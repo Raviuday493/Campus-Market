@@ -1,69 +1,219 @@
-import Image from "next/image";
+import Form from "next/form";
+import Link from "next/link";
+import { Suspense } from "react";
+import { CategoryIcon } from "@/components/category-icon";
+import { CARD_SELECT, ListingCard, ListingGridSkeleton } from "@/components/listing-card";
+import { db } from "@/lib/db";
+import { CATEGORIES, escapeLike, isCategory, type CategoryKey } from "@/lib/listing-options";
+import type { Prisma } from "@/generated/prisma/client";
 
-export default function Home() {
+type SearchParams = PageProps<"/">["searchParams"];
+
+const MAX_RESULTS = 60;
+
+export default function Home({ searchParams }: PageProps<"/">) {
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
+    <div className="space-y-8">
+      <section className="relative overflow-hidden rounded-2xl bg-stone-900 px-5 py-8 text-white sm:px-10 sm:py-12">
+        <div
+          aria-hidden
+          className="pointer-events-none absolute -right-16 -top-16 h-56 w-56 rounded-full bg-amber-500/20 blur-2xl"
         />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+        <p className="text-sm font-medium text-amber-400">For students, by students</p>
+        <h1 className="mt-2 max-w-xl text-3xl font-bold leading-tight sm:text-4xl">
+          Buy and sell on campus
+        </h1>
+        <p className="mt-2 max-w-xl text-stone-300">
+          Textbooks, cycles, lamps, mattresses — find them from students nearby, or list yours in a minute.
+        </p>
+        <Suspense fallback={<SearchBar />}>
+          <SearchBarWithParams searchParams={searchParams} />
+        </Suspense>
+      </section>
+
+      <Suspense fallback={<CategoryNav />}>
+        <CategoryNavWithParams searchParams={searchParams} />
+      </Suspense>
+
+      <Suspense fallback={<ListingGridSkeleton />}>
+        <Results searchParams={searchParams} />
+      </Suspense>
+    </div>
+  );
+}
+
+async function readFilters(searchParams: SearchParams) {
+  const sp = await searchParams;
+  const q = typeof sp.q === "string" ? sp.q.trim().slice(0, 100) : "";
+  const category = isCategory(sp.category) ? sp.category : undefined;
+  return { q, category };
+}
+
+function href({ q, category }: { q?: string; category?: string }) {
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (category) params.set("category", category);
+  const s = params.toString();
+  return s ? `/?${s}` : "/";
+}
+
+async function SearchBarWithParams({ searchParams }: { searchParams: SearchParams }) {
+  const { q, category } = await readFilters(searchParams);
+  return <SearchBar q={q} category={category} />;
+}
+
+function SearchBar({ q = "", category }: { q?: string; category?: string }) {
+  return (
+    <Form action="/" role="search" className="mt-6 flex max-w-2xl flex-col gap-2 min-[360px]:flex-row">
+      {category && <input type="hidden" name="category" value={category} />}
+      <label htmlFor="search" className="sr-only">
+        Search listings
+      </label>
+      <div className="relative min-w-0 flex-1">
+        <svg
+          aria-hidden
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-stone-400"
+        >
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+        </svg>
+        <input
+          id="search"
+          name="q"
+          type="search"
+          defaultValue={q}
+          maxLength={100}
+          placeholder="Search books, cycles, lamps…"
+          className="input h-12 pl-10 text-base text-stone-900"
+        />
+      </div>
+      <button className="btn-primary h-12 px-5 text-base">Search</button>
+    </Form>
+  );
+}
+
+async function CategoryNavWithParams({ searchParams }: { searchParams: SearchParams }) {
+  const { q, category } = await readFilters(searchParams);
+  return <CategoryNav q={q} active={category} />;
+}
+
+function CategoryNav({ q = "", active }: { q?: string; active?: CategoryKey }) {
+  const items: [CategoryKey | "ALL", string][] = [["ALL", "All"], ...(Object.entries(CATEGORIES) as [CategoryKey, string][])];
+  return (
+    <nav aria-label="Categories">
+      <ul className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0">
+        {items.map(([key, label]) => {
+          const selected = key === "ALL" ? !active : active === key;
+          return (
+            <li key={key} className="shrink-0">
+              <Link
+                href={href({ q, category: key === "ALL" ? undefined : key })}
+                aria-current={selected ? "page" : undefined}
+                className={`flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-medium transition ${
+                  selected
+                    ? "border-stone-900 bg-stone-900 text-white"
+                    : "border-stone-300 bg-white text-stone-700 hover:border-stone-500"
+                }`}
+              >
+                <CategoryIcon category={key} className="h-4 w-4" />
+                {label}
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
+  );
+}
+
+async function Results({ searchParams }: { searchParams: SearchParams }) {
+  const { q, category } = await readFilters(searchParams);
+  const term = escapeLike(q);
+  const where: Prisma.ListingWhereInput = {
+    status: "ACTIVE",
+    ...(category && { category }),
+    ...(q && {
+      OR: [
+        { title: { contains: term, mode: "insensitive" } },
+        { description: { contains: term, mode: "insensitive" } },
+      ],
+    }),
+  };
+  const listings = await db.listing.findMany({
+    where,
+    orderBy: { createdAt: "desc" },
+    take: MAX_RESULTS,
+    select: CARD_SELECT,
+  });
+
+  const filtered = Boolean(q || category);
+  const heading = q
+    ? `Results for “${q}”${category ? ` in ${CATEGORIES[category]}` : ""}`
+    : category
+      ? CATEGORIES[category]
+      : "Latest listings";
+
+  return (
+    <section aria-labelledby="results-heading" className="space-y-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 id="results-heading" className="text-xl font-bold">
+          {heading}
+        </h2>
+        <p className="text-sm text-stone-500">
+          {listings.length === MAX_RESULTS ? `Newest ${MAX_RESULTS}` : `${listings.length} available`}
+          {filtered && (
+            <>
+              {" · "}
+              <Link href="/" className="font-medium text-stone-700 underline underline-offset-2">
+                Clear filters
+              </Link>
+            </>
+          )}
+        </p>
+      </div>
+
+      {listings.length === 0 ? (
+        <EmptyState q={q} category={category} />
+      ) : (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4">
+          {listings.map((l, i) => (
+            <ListingCard key={l.id} listing={l} priority={i < 4} />
+          ))}
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
+      )}
+    </section>
+  );
+}
+
+function EmptyState({ q, category }: { q: string; category?: CategoryKey }) {
+  const filtered = Boolean(q || category);
+  return (
+    <div className="rounded-2xl border border-dashed border-stone-300 bg-white px-6 py-12 text-center">
+      <div className="mx-auto grid h-12 w-12 place-items-center rounded-full bg-amber-100 text-amber-700">
+        <CategoryIcon category={category ?? "ALL"} className="h-6 w-6" />
+      </div>
+      <p className="mt-4 font-semibold">
+        {filtered ? "Nothing matches that yet" : "No listings yet — be the first!"}
+      </p>
+      <p className="mx-auto mt-1 max-w-sm text-sm text-stone-500">
+        {filtered
+          ? "Try a shorter search or another category. New things get listed every day."
+          : "Clear out your room: old textbooks, a cycle, a lamp. Someone on campus needs it."}
+      </p>
+      <div className="mt-5 flex flex-wrap justify-center gap-3">
+        {filtered && (
+          <Link href="/" className="btn-secondary">
+            See all listings
+          </Link>
+        )}
+        <Link href="/sell" className="btn-primary">
+          Post a listing
+        </Link>
+      </div>
     </div>
   );
 }
