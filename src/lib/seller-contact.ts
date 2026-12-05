@@ -1,24 +1,39 @@
 import "server-only";
+import type { Listing } from "@/generated/prisma/client";
 import { getCurrentUser } from "./auth";
-import { db } from "./db";
+import { type ContactAccess, type ContactMethodKey, type OtherContact, contactAccess, readStoredOthers } from "./contact";
 
-export type SellerContact = {
-  email: string;
+export type ListingContact = {
   phone: string | null;
-  hostel: string | null;
+  email: string | null;
+  others: OtherContact[];
+  preferred: ContactMethodKey | null;
 };
 
+type ContactFields = Pick<
+  Listing,
+  "contactPhone" | "contactEmail" | "contactOther" | "preferredContact" | "contactVisibility"
+>;
+
 /**
- * The only way to read a seller's email, phone or hostel. Returns null unless
- * the viewer is signed in with a verified email, so the details are never
- * fetched, let alone rendered or sent, for anyone else.
+ * The only way a listing's contact details reach a page. Works out what the
+ * current viewer may see, and returns the details only when they may see them,
+ * so nothing is rendered or sent for anyone else. Decided per request on the
+ * server; the browser never receives these details for a hidden listing.
  */
-export async function getSellerContact(listingId: string): Promise<SellerContact | null> {
+export async function listingContact(
+  listing: ContactFields,
+): Promise<{ access: ContactAccess; contact: ListingContact | null }> {
   const viewer = await getCurrentUser();
-  if (!viewer?.emailVerified) return null;
-  const listing = await db.listing.findUnique({
-    where: { id: listingId },
-    select: { seller: { select: { email: true, phone: true, hostel: true } } },
-  });
-  return listing?.seller ?? null;
+  const access = contactAccess(listing.contactVisibility, viewer);
+  if (access.kind !== "shown") return { access, contact: null };
+  return {
+    access,
+    contact: {
+      phone: listing.contactPhone,
+      email: listing.contactEmail,
+      others: readStoredOthers(listing.contactOther),
+      preferred: listing.preferredContact,
+    },
+  };
 }

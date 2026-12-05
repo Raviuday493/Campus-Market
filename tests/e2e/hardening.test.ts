@@ -6,10 +6,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import bcrypt from "bcryptjs";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { PrismaClient } from "@/generated/prisma/client";
 import { startApp } from "../helpers/app-server";
+import { addSessionFor, loginWithCode } from "../helpers/browser-auth";
 
 assertTestDatabase();
 
@@ -33,18 +33,16 @@ let app: Awaited<ReturnType<typeof startApp>>;
 let browser: Browser;
 const contexts: BrowserContext[] = [];
 
-type Student = { id: string; name: string; email: string; password: string };
+type Student = { id: string; name: string; email: string };
 async function makeStudent(key: string, opts: { verified?: boolean; phone?: string } = {}): Promise<Student> {
   const s = {
     name: `${key[0].toUpperCase()}${key.slice(1)} Tester`,
     email: `hard.${key}@${CAMPUS_DOMAIN}`,
-    password: `${key}-password-123`,
   };
   const { id } = await db.user.create({
     data: {
       name: s.name,
       email: s.email,
-      passwordHash: await bcrypt.hash(s.password, 4),
       emailVerified: opts.verified ?? true,
       phone: opts.phone,
     },
@@ -64,14 +62,7 @@ async function go(page: Page, pathname: string) {
   return res;
 }
 
-async function login(page: Page, s: Student) {
-  await go(page, "/login");
-  await page.fill("#email", s.email);
-  await page.fill("#password", s.password);
-  await page.click('form button[type="submit"]');
-  await page.waitForURL((u) => !u.pathname.startsWith("/login"));
-  await page.waitForLoadState("networkidle");
-}
+const login = (page: Page, s: Student) => loginWithCode(page, B, s.email, app.mock.latestCode);
 
 async function openMenu(page: Page) {
   await page.getByRole("button", { name: /^Account menu for / }).click();
@@ -132,7 +123,7 @@ async function listingFor(sellerId: string, title: string, extra: { status?: "AC
 }
 
 before(async () => {
-  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit" CASCADE`);
+  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit", "EmailCode" CASCADE`);
   app = await startApp(PORT);
   browser = await chromium.launch(
     process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" },
@@ -144,7 +135,7 @@ after(async () => {
   for (const ctx of contexts) await ctx.close().catch(() => {});
   await browser?.close();
   await app?.stop();
-  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit" CASCADE`);
+  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit", "EmailCode" CASCADE`);
   await db.$disconnect();
 });
 
@@ -309,59 +300,57 @@ describe("rate limits", () => {
     await go(page, "/signup");
     await page.fill("#name", "Limit Tester");
     await page.fill("#email", "someone@not-campus.example");
-    await page.fill("#password", "password-123");
     await page.click('form button[type="submit"]');
-    await page.getByText("Use your campus email address").waitFor();
+    await page.getByText("Use your BITS email").waitFor();
     const signupAction = actions.at(-1)!;
 
     const { limit } = RULES["signup:ip"];
     for (let i = 0; i < limit; i++) {
       // The client controls everything left of the proxy's entry; it changes every time.
       const r = await replay(signupAction, { forwardedFor: `198.51.100.${i}, 203.0.113.10` });
-      assert.ok(r.text.includes("Use your campus email address"), `attempt ${i + 1} is processed`);
+      assert.ok(r.text.includes("Use your BITS email"), `attempt ${i + 1} is processed`);
     }
     const blocked = await replay(signupAction, { forwardedFor: "198.51.100.250, 203.0.113.10" });
     assert.ok(blocked.text.includes("Too many sign-ups from your network. Try again in"));
-    assert.ok(!blocked.text.includes("Use your campus email address"), "blocked before any other work");
+    assert.ok(!blocked.text.includes("Use your BITS email"), "blocked before any other work");
 
     // Another network is unaffected.
     const elsewhere = await replay(signupAction, { forwardedFor: "203.0.113.11" });
-    assert.ok(elsewhere.text.includes("Use your campus email address"));
+    assert.ok(elsewhere.text.includes("Use your BITS email"));
   });
 
-  test("failed logins lock that account for a while, from any IP, without revealing whether it exists", async () => {
+  test("code requests are limited per account, from any IP, and only one email goes out", async () => {
     const victim = await makeStudent("victim");
     const page = await newPage();
     const actions = captureActions(page);
     await go(page, "/login");
     await page.fill("#email", victim.email);
-    await page.fill("#password", "wrong-password-0");
     await page.click('form button[type="submit"]');
-    await page.getByText("Wrong email or password").waitFor();
-    const loginAction = actions.at(-1)!;
+    await page.getByLabel("Digit 1 of 6").waitFor();
+    const requestAction = actions.at(-1)!;
 
     const { limit } = RULES["login:account"];
     for (let i = 1; i < limit; i++) {
-      const r = await replay(loginAction, { forwardedFor: `203.0.113.${100 + i}` });
-      assert.ok(r.text.includes("Wrong email or password"), `attempt ${i + 1}`);
+      const r = await replay(requestAction, { forwardedFor: `203.0.113.${100 + i}` });
+      assert.ok(r.text.includes("We sent you a code a moment ago"), `attempt ${i + 1}`);
     }
-    const locked = await replay(loginAction, { forwardedFor: "203.0.113.200" });
+    const locked = await replay(requestAction, { forwardedFor: "203.0.113.200" });
     assert.ok(locked.text.includes("Too many sign-in attempts. Try again in 15 minutes."));
+    assert.equal(app.mock.sentTo(victim.email).length, 1, "the inbox isn't flooded");
 
-    // Even the right password waits until the window ends.
-    await page.fill("#password", victim.password);
+    // The browser is blocked too until the window ends.
+    await go(page, "/login");
+    await page.fill("#email", victim.email);
     await page.click('form button[type="submit"]');
     await page.getByText("Too many sign-in attempts").waitFor();
-    assert.equal(new URL(page.url()).pathname, "/login");
 
-    // An email with no account behaves exactly the same.
-    const ghost = `hard.ghost@${CAMPUS_DOMAIN}`;
-    const swap: [string, string] = [victim.email, ghost];
+    // An email with no account is limited the same way.
+    const swap: [string, string] = [victim.email, `hard.ghost@${CAMPUS_DOMAIN}`];
     for (let i = 0; i < limit; i++) {
-      const r = await replay(loginAction, { forwardedFor: `203.0.113.${50 + i}`, swap });
-      assert.ok(r.text.includes("Wrong email or password"));
+      const r = await replay(requestAction, { forwardedFor: `203.0.113.${50 + i}`, swap });
+      assert.ok(r.text.includes("no account with this email yet"));
     }
-    assert.ok((await replay(loginAction, { forwardedFor: "203.0.113.99", swap })).text.includes("Too many sign-in attempts"));
+    assert.ok((await replay(requestAction, { forwardedFor: "203.0.113.99", swap })).text.includes("Too many sign-in attempts"));
 
     // Other accounts can still log in.
     const fine = await makeStudent("unaffected");
@@ -370,16 +359,39 @@ describe("rate limits", () => {
     assert.equal(new URL(p2.url()).pathname, "/");
   });
 
-  test("a successful login clears the account's failure count", async () => {
+  test("a code allows 5 wrong tries, then even the right code is refused", async () => {
+    const s = await makeStudent("guesser");
+    const page = await newPage();
+    await go(page, "/login");
+    await page.fill("#email", s.email);
+    await page.click('form button[type="submit"]');
+    await page.getByLabel("Digit 1 of 6").waitFor();
+    const real = app.mock.latestCode(s.email);
+    const wrong = real === "000000" ? "111111" : "000000";
+    for (let left = 4; left >= 1; left--) {
+      await page.getByLabel("Digit 1 of 6").click();
+      await page.keyboard.type(wrong, { delay: 10 });
+      await page.getByText(`That code isn't right. ${left} ${left === 1 ? "try" : "tries"} left.`).waitFor();
+    }
+    await page.getByLabel("Digit 1 of 6").click();
+    await page.keyboard.type(wrong, { delay: 10 });
+    await page.getByText("Too many incorrect tries (5)").waitFor();
+    await page.getByLabel("Digit 1 of 6").click();
+    await page.keyboard.type(real, { delay: 10 });
+    await page.getByText("Too many incorrect tries (5)").waitFor();
+    assert.equal(new URL(page.url()).pathname, "/login");
+    assert.equal(await db.session.count({ where: { userId: s.id } }), 0, "not signed in");
+  });
+
+  test("a successful login clears the account's request count", async () => {
     const s = await makeStudent("forgetful");
     const page = await newPage();
-    for (let i = 0; i < RULES["login:account"].limit - 1; i++) {
-      await go(page, "/login");
-      await page.fill("#email", s.email);
-      await page.fill("#password", "nope-nope-nope");
-      await page.click('form button[type="submit"]');
-      await page.getByText("Wrong email or password").waitFor();
-    }
+    const actions = captureActions(page);
+    await go(page, "/login");
+    await page.fill("#email", s.email);
+    await page.click('form button[type="submit"]');
+    await page.getByLabel("Digit 1 of 6").waitFor();
+    for (let i = 0; i < RULES["login:account"].limit - 2; i++) await replay(actions.at(-1)!);
     const key = `login:account:${createHash("sha256").update(s.email).digest("base64url").slice(0, 22)}`;
     assert.equal((await db.rateLimit.findUniqueOrThrow({ where: { key } })).count, RULES["login:account"].limit - 1);
     await login(page, s);
@@ -391,9 +403,8 @@ describe("rate limits", () => {
     const actions = captureActions(page);
     await go(page, "/login");
     await page.fill("#email", `hard.sweep0000@${CAMPUS_DOMAIN}`);
-    await page.fill("#password", "guess-guess-guess");
     await page.click('form button[type="submit"]');
-    await page.getByText("Wrong email or password").waitFor();
+    await page.getByText("There's no account with this email yet.").waitFor();
     const loginAction = actions.at(-1)!;
 
     const { limit } = RULES["login:ip"];
@@ -404,7 +415,7 @@ describe("rate limits", () => {
       const batch = await Promise.all(
         Array.from({ length: Math.min(10, limit - start) }, (_, k) => send(start + k)),
       );
-      for (const r of batch) assert.ok(r.text.includes("Wrong email or password"));
+      for (const r of batch) assert.ok(r.text.includes("no account with this email yet"));
     }
     assert.ok((await send(9999)).text.includes("Too many sign-in attempts"));
   });
@@ -414,7 +425,8 @@ describe("rate limits", () => {
     await db.$executeRawUnsafe(`DELETE FROM "RateLimit" WHERE "key" LIKE 'otp-%'`);
     const s = await makeStudent("otpuser", { verified: false });
     const page = await newPage();
-    await login(page, s);
+    await addSessionFor(db, page.context(), B, s.id); // a session from before login codes
+    await go(page, "/verify-email");
     await page.getByRole("button", { name: "Send verification code" }).click();
     await page.getByText("We've sent a new code").waitFor();
     await page.getByLabel("Digit 1 of 6").click();
@@ -452,7 +464,7 @@ describe("bug fixes", () => {
   test("unverified signed-in students on /login go to verification", async () => {
     const s = await makeStudent("unverified-login", { verified: false });
     const page = await newPage();
-    await login(page, s);
+    await addSessionFor(db, page.context(), B, s.id); // a session from before login codes
     await go(page, "/signup");
     assert.equal(new URL(page.url()).pathname, "/verify-email");
   });
@@ -462,7 +474,6 @@ describe("bug fixes", () => {
     await go(page, "/signup");
     await page.fill("#name", "Copy Cat");
     await page.fill("#email", buyer.email.toUpperCase());
-    await page.fill("#password", "password-123");
     await page.click('form button[type="submit"]');
     await page.getByText("An account with this email already exists. Log in instead.").waitFor();
     assert.equal(await page.inputValue("#name"), "Copy Cat", "form keeps what was typed");
@@ -473,10 +484,9 @@ describe("bug fixes", () => {
     await go(page, "/signup");
     await page.fill("#name", "Phone Person");
     await page.fill("#email", `hard.phone@${CAMPUS_DOMAIN}`);
-    await page.fill("#password", "password-123");
     await page.fill("#phone", "098765 43211");
     await page.click('form button[type="submit"]');
-    await page.waitForURL(/\/verify-email/);
+    await page.getByLabel("Digit 1 of 6").waitFor();
     const row = await db.user.findUniqueOrThrow({ where: { email: `hard.phone@${CAMPUS_DOMAIN}` } });
     assert.equal(row.phone, "+919876543211");
 
@@ -484,7 +494,6 @@ describe("bug fixes", () => {
     await go(p2, "/signup");
     await p2.fill("#name", "Bad Phone");
     await p2.fill("#email", `hard.badphone@${CAMPUS_DOMAIN}`);
-    await p2.fill("#password", "password-123");
     await p2.fill("#phone", "12345");
     await p2.click('form button[type="submit"]');
     await p2.getByText("Enter a 10-digit mobile number").waitFor();
@@ -497,11 +506,15 @@ describe("bug fixes", () => {
     assert.ok(href?.startsWith("https://wa.me/919876500000?text="));
   });
 
-  test("the verification email's subject doesn't contain the code", () => {
-    const last = app.mock.history.at(-1)!;
-    assert.equal(last.subject, "Verify your Campus Marketplace email");
-    assert.ok(!/\d{6}/.test(last.subject));
-    assert.ok(/\b\d{6}\b/.test(last.text), "the code is in the body");
+  test("code emails keep the code out of the subject", () => {
+    const signupMail = app.mock.sentTo(`hard.phone@${CAMPUS_DOMAIN}`).at(-1)!;
+    assert.equal(signupMail.subject, "Verify your Campus Marketplace email");
+    const loginMail = app.mock.sentTo(buyer.email).at(-1)!;
+    assert.equal(loginMail.subject, "Your Campus Marketplace sign-in code");
+    for (const m of [signupMail, loginMail]) {
+      assert.ok(!/\d{6}/.test(m.subject));
+      assert.ok(/\b\d{6}\b/.test(m.text), "the code is in the body");
+    }
   });
 
   test("a sold listing hides the seller's contact details", async () => {

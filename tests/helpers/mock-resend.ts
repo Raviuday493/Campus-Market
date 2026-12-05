@@ -54,7 +54,8 @@ export async function startMockResend() {
     },
     /** The code from the newest email to `address`. */
     latestCode(address: string) {
-      const mine = this.sentTo(address);
+      // Not `this.sentTo`: tests pass this function around on its own.
+      const mine = emails.filter((e) => e.to.includes(address));
       const match = mine.at(-1)?.text.match(/\b(\d{6})\b/);
       if (!match) throw new Error(`No code emailed to ${address}`);
       return match[1];

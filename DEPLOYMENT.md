@@ -9,8 +9,10 @@ The simplest reliable setup, all on free tiers for a beta:
 | Photos | **Cloudinary** (Free) | Vercel's disk doesn't persist; Cloudinary also resizes photos and serves WebP/AVIF |
 | Email | **Resend** (Free) | Verification codes |
 
-Free-tier limits to keep an eye on: Resend sends **100 emails a day / 3,000 a month**
-(each sign-up and each "resend code" is one email). Cloudinary gives 25 credits a month
+Free-tier limits to keep an eye on: Resend sends **100 emails a day / 3,000 a month**.
+Every login is an email now (there are no passwords), as are sign-ups and "resend code".
+Sessions last 7 days, so each active student needs roughly one email a week, but a busy
+launch day could pass 100. Resend Pro ($20/month, 50,000 emails) removes the daily cap. Cloudinary gives 25 credits a month
 (1 credit ≈ 1 GB stored or 1 GB delivered). Neon Free has 0.5 GB of storage and pauses
 when idle (the first request after a pause takes about a second). Vercel Hobby is for
 non-commercial projects.

@@ -14,7 +14,6 @@ type Rule = { limit: number; windowSeconds: number };
 export const RULES = {
   "login:ip": { limit: 100, windowSeconds: 15 * 60 },
   "login:account": { limit: 10, windowSeconds: 15 * 60 },
-  "signup:ip": { limit: 30, windowSeconds: 60 * 60 },
   "otp-send:ip": { limit: 60, windowSeconds: 60 * 60 },
   "otp-verify:ip": { limit: 120, windowSeconds: 15 * 60 },
 } as const satisfies Record<string, Rule>;

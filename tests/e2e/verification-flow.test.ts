@@ -4,10 +4,10 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import bcrypt from "bcryptjs";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { PrismaClient } from "@/generated/prisma/client";
 import { startApp } from "../helpers/app-server";
+import { addSessionFor, loginWithCode, typeCode } from "../helpers/browser-auth";
 
 assertTestDatabase();
 
@@ -24,11 +24,10 @@ let mock: Awaited<ReturnType<typeof startApp>>["mock"];
 let uploadDir: string;
 let browser: Browser;
 
-type Student = { name: string; email: string; password: string; phone?: string };
+type Student = { name: string; email: string; phone?: string };
 const student = (key: string, phone?: string): Student => ({
   name: `${key[0].toUpperCase()}${key.slice(1)} Student`,
   email: `e2e.${key}@${CAMPUS_DOMAIN}`,
-  password: `${key}-password-123`,
   phone,
 });
 const seller = student("seller", "9876543210");
@@ -36,6 +35,7 @@ const buyer = student("buyer");
 const pending = student("pending");
 const other = student("other");
 const legacy = student("legacy", "9123456780");
+const oldTimer = student("oldtimer");
 
 const sessions: Record<string, { ctx: BrowserContext; page: Page }> = {};
 
@@ -59,24 +59,23 @@ async function sessionCookie(key: string) {
   return c.value;
 }
 
+/** Fills in the sign-up form; it then shows the code boxes. */
 async function signup(page: Page, s: Student) {
   await go(page, "/signup");
   await page.fill("#name", s.name);
   await page.fill("#email", s.email);
-  await page.fill("#password", s.password);
   if (s.phone) await page.fill("#phone", s.phone);
   await page.click('form button[type="submit"]');
-  await page.waitForURL(/\/verify-email/);
-  await page.waitForLoadState("networkidle");
+  await page.getByLabel("Digit 1 of 6").waitFor();
 }
 
-async function login(page: Page, s: Student, next = "") {
-  await go(page, `/login${next ? `?next=${encodeURIComponent(next)}` : ""}`);
-  await page.fill("#email", s.email);
-  await page.fill("#password", s.password);
-  await page.click('form button[type="submit"]');
-  await page.waitForURL((u) => !u.pathname.startsWith("/login"));
-  await page.waitForLoadState("networkidle");
+const login = (page: Page, s: Student, next = "") => loginWithCode(page, B, s.email, mock.latestCode, next);
+
+/** A browser holding a session for `s` from before login codes, verified or not. */
+async function openWithSession(key: string, s: Student) {
+  const page = await open(key);
+  await addSessionFor(db, sessions[key].ctx, B, (await userRow(s.email)).id);
+  return page;
 }
 
 /** Logs out through the account menu in the header. */
@@ -84,12 +83,6 @@ async function logout(page: Page) {
   await page.getByRole("button", { name: /^Account menu for / }).click();
   await page.getByRole("button", { name: "Log out", exact: true }).click();
   await page.getByRole("link", { name: "Log in" }).waitFor();
-}
-
-/** Types into the six boxes; the form submits itself when the last digit lands. */
-async function typeCode(page: Page, code: string) {
-  await page.getByLabel("Digit 1 of 6").click();
-  await page.keyboard.type(code, { delay: 20 });
 }
 
 const userRow = (email: string) => db.user.findUniqueOrThrow({ where: { email } });
@@ -131,7 +124,7 @@ async function fetchAs(pathname: string, cookie?: string, rsc = false) {
 // ---------------------------------------------------------------- lifecycle
 
 before(async () => {
-  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit" CASCADE`);
+  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit", "EmailCode" CASCADE`);
   app = await startApp(PORT);
   mock = app.mock;
   uploadDir = app.uploadDir;
@@ -145,7 +138,7 @@ before(async () => {
       name: legacy.name,
       email: legacy.email,
       phone: legacy.phone,
-      passwordHash: await bcrypt.hash(legacy.password, 4),
+      passwordHash: "$2b$04$legacy.password.hash.from.before.codes.xxxxxxxxxxxx",
       listings: {
         create: {
           title: "Legacy cycle from before verification",
@@ -159,6 +152,8 @@ before(async () => {
     },
   });
 
+  await db.user.create({ data: { name: oldTimer.name, email: oldTimer.email, passwordHash: "$2b$04$old" } });
+
   browser = await chromium.launch(
     process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" },
   );
@@ -167,19 +162,23 @@ before(async () => {
 after(async () => {
   await browser?.close();
   await app?.stop();
-  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit" CASCADE`);
+  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit", "EmailCode" CASCADE`);
   await db.$disconnect();
 });
 
 // ---------------------------------------------------------------- tests
 
 describe("sign-up and verification", () => {
-  test("1-3. sign-up creates an unverified account and emails a code", async () => {
+  test("1-3. sign-up asks for no password, creates an unverified account and emails a code", async () => {
     const page = await open("seller");
+    await go(page, "/signup");
+    assert.equal(await page.locator('input[type="password"]').count(), 0, "no password field");
     await signup(page, seller);
 
     const user = await userRow(seller.email);
     assert.equal(user.emailVerified, false);
+    assert.equal(user.passwordHash, null);
+    assert.ok(!(await sessions.seller.ctx.cookies()).some((c) => c.name === "session"), "not signed in until the code is entered");
     assert.equal(await db.emailVerification.count({ where: { userId: user.id } }), 1);
     assert.equal(mock.sentTo(seller.email).length, 1);
 
@@ -229,12 +228,13 @@ describe("sign-up and verification", () => {
 
   test("10. resend (after the cooldown) sends a new code; the old one stops working", async () => {
     const page = await open("pending");
+    await page.clock.install(); // so the 60-second countdown can be skipped
     await signup(page, pending);
     const oldCode = mock.latestCode(pending.email);
     const user = await userRow(pending.email);
     await db.$executeRaw`UPDATE "EmailVerification" SET "lastSentAt" = "lastSentAt" - interval '61 seconds' WHERE "userId" = ${user.id}`;
+    await page.clock.fastForward(61_000);
 
-    await go(page, "/verify-email");
     await page.getByRole("button", { name: "Resend code", exact: true }).click();
     await page.getByText("We've sent a new code. Older codes no longer work.").waitFor();
     assert.ok(await page.getByRole("button", { name: /Resend code in (59|60)s/ }).isDisabled());
@@ -246,6 +246,30 @@ describe("sign-up and verification", () => {
       await page.getByText(/That code isn't right/).waitFor();
     }
     assert.equal((await userRow(pending.email)).emailVerified, false);
+  });
+
+  test("logging in asks only for the BITS email, then a code", async () => {
+    const page = await open("probe");
+    await go(page, "/login");
+    assert.equal(await page.locator('input[type="password"]').count(), 0, "no password field");
+
+    await page.fill("#email", "someone@gmail.com");
+    await page.click('form button[type="submit"]');
+    await page.getByText(`Use your BITS email (…@${CAMPUS_DOMAIN})`).waitFor();
+
+    await page.fill("#email", `nobody.here@${CAMPUS_DOMAIN}`);
+    await page.click('form button[type="submit"]');
+    await page.getByText("There's no account with this email yet.").waitFor();
+    assert.equal(await page.getByRole("link", { name: "Create an account" }).count(), 2);
+
+    // "Use a different email" goes back to the first step.
+    await page.fill("#email", seller.email);
+    await page.click('form button[type="submit"]');
+    await page.getByLabel("Digit 1 of 6").waitFor();
+    assert.equal(mock.history.at(-1)!.subject, "Your Campus Marketplace sign-in code");
+    await page.getByRole("button", { name: "Use a different email" }).click();
+    await page.locator("#email").waitFor();
+    await sessions.probe.ctx.close();
   });
 
   test("one student can't verify with a code sent to someone else", async () => {
@@ -315,7 +339,9 @@ describe("authorization", () => {
   });
 
   test("12. an unverified student is sent to verify instead of /sell", async () => {
-    const { page } = sessions.other;
+    // `other` signed up but never entered the code; give them a session from before login codes.
+    await sessions.other.ctx.close();
+    const page = await openWithSession("other", other);
     await go(page, "/sell");
     assert.equal(new URL(page.url()).pathname, "/verify-email");
     assert.equal(new URL(page.url()).searchParams.get("next"), "/sell");
@@ -391,9 +417,9 @@ describe("authorization", () => {
 });
 
 describe("existing accounts and everyday use", () => {
-  test("19-21. a pre-existing account can log in, and its listing and photo are intact", async () => {
-    const page = await open("legacy");
-    await login(page, legacy);
+  test("19-21. a pre-existing account's session, listing and photo are intact", async () => {
+    const page = await openWithSession("legacy", legacy);
+    await go(page, "/sell");
     assert.equal(new URL(page.url()).pathname, "/verify-email");
     await page.getByText("isn't verified yet").waitFor();
     assert.equal(mock.sentTo(legacy.email).length, 0, "no code until they ask");
@@ -453,13 +479,20 @@ describe("existing accounts and everyday use", () => {
     assert.equal(new URL(page.url()).pathname, "/login");
   });
 
-  test("an unverified student who logs in is taken to the verify page", async () => {
+  test("a pre-existing password account logs in with just an email code, which also verifies it", async () => {
+    const page = await open("oldtimer");
+    await login(page, oldTimer, "/my-listings");
+    assert.equal(new URL(page.url()).pathname, "/my-listings");
+    assert.equal((await userRow(oldTimer.email)).emailVerified, true);
+  });
+
+  test("an unverified student who logs in with a code is verified and goes where they were headed", async () => {
     const page = sessions.other.page;
     await go(page, "/");
     await logout(page);
-    await login(page, other, "/my-listings");
-    assert.equal(new URL(page.url()).pathname, "/verify-email");
-    assert.equal(new URL(page.url()).searchParams.get("next"), "/my-listings");
+    await login(page, other, "/sell");
+    assert.equal(new URL(page.url()).pathname, "/sell");
+    assert.equal((await userRow(other.email)).emailVerified, true);
   });
 
   test("the server never logged a code or the API key", () => {

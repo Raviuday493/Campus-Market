@@ -1,8 +1,9 @@
 "use client";
 
 import { useActionState, useEffect, useMemo, useRef, useState } from "react";
-import type { FormState } from "@/app/actions/auth";
+import type { FormState } from "@/lib/form-state";
 import { CATEGORIES, CONDITIONS } from "@/lib/listing-options";
+import { ContactFields, type ContactDefaults, useOtherRows } from "./contact-fields";
 import { FieldError, invalidProps } from "./field-error";
 import { SubmitButton } from "./submit-button";
 
@@ -80,15 +81,29 @@ function syncInput(input: HTMLInputElement | null, files: File[]) {
 export function ListingForm({
   action,
   initial,
+  contact,
   submitLabel,
 }: {
   action: (state: FormState, formData: FormData) => Promise<FormState>;
   initial?: Initial;
+  /** Contact details to start from: the seller's own on a new listing, the saved ones when editing. */
+  contact: ContactDefaults;
   submitLabel: string;
 }) {
   const [state, formAction] = useActionState(action, undefined);
   const v = state?.values ?? initial;
   const e = state?.fieldErrors;
+  const other = useOtherRows(contact.others);
+  // After a failed submit, show what was typed rather than the saved values.
+  const contactNow: ContactDefaults = state?.values
+    ? {
+        phone: state.values.phone ?? "",
+        email: state.values.email ?? "",
+        preferred: state.values.preferredContact ?? "",
+        visibility: state.values.contactVisibility ?? contact.visibility,
+        others: contact.others,
+      }
+    : contact;
 
   const [kept, setKept] = useState<string[]>(initial?.images ?? []);
   const [files, setFiles] = useState<File[]>([]);
@@ -223,6 +238,15 @@ export function ListingForm({
         />
         <FieldError id="description-error" errors={e?.description} />
       </div>
+
+      <ContactFields
+        defaults={contactNow}
+        errors={e}
+        rows={other.rows}
+        addRow={other.add}
+        updateRow={other.update}
+        removeRow={other.remove}
+      />
 
       <fieldset>
         <legend className="label">

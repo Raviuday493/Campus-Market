@@ -17,16 +17,47 @@ npm run dev                       # http://localhost:3000
 
 `ALLOWED_EMAIL_DOMAINS` in `.env` controls which email domains can sign up (comma-separated).
 
-## Email verification
+## Signing in
 
-New students get a 6-digit code by email and must enter it before they can post or edit
-listings or see sellers' contact details. Unverified students can still log in, browse,
-search and open listings. Codes expire after 10 minutes, allow 5 tries, can be resent
-every 60 seconds (at most 5 per hour), and are stored only as a keyed hash.
+There are no passwords. Students sign up with their name and BITS email (plus an optional
+WhatsApp number and hostel), and log in by entering their email: a 6-digit code is emailed
+and entering it signs them in. Entering a code also verifies the email, which is needed to
+post or edit listings. Contact details are controlled per listing (see below).
 
-Emails are sent with [Resend](https://resend.com). Set `RESEND_API_KEY` and `EMAIL_FROM`
-in `.env`. Without them, sign-up still works but no code is sent (the server logs a
-warning, never the code).
+Codes expire after 10 minutes, allow 5 tries, can be resent every 60 seconds (at most 5 per
+hour), and are stored only as a keyed hash. Sessions last 7 days.
+
+Emails are sent with [Resend](https://resend.com) (`RESEND_API_KEY` and `EMAIL_FROM`).
+
+### Reading codes locally
+
+`.env.development.local` (git-ignored, used only by `npm run dev`) sends email to a local
+inbox instead of Resend:
+
+```bash
+npm run mailbox   # inbox at http://localhost:3025
+npm run dev       # app at http://localhost:3000
+```
+
+Nothing leaves your computer. Delete `.env.development.local` to use real Resend settings
+from `.env` while developing.
+
+## Contact details
+
+Each listing has its own contact details, filled in under the description on the sell form:
+phone (optional, Indian mobile), email (prefilled with your verified BITS email), up to three
+other handles (Telegram, Instagram or free text), and the method buyers should use.
+
+Who can see them is chosen per listing:
+
+- **Share after I accept a request** (default): hidden from everyone for now. Buyers will get the
+  details once a seller accepts their request, which isn't built yet.
+- **Show on my listing**: signed-in, verified students see them on the listing. Anonymous
+  visitors never do.
+- **Keep private**: never shown. Buyers are meant to use in-app chat, which isn't built yet.
+
+Listings posted before this change have no contact details, so they show none until the seller
+edits them. Telegram and Instagram handles become links; free text is shown as text only.
 
 ## Security
 
@@ -70,7 +101,8 @@ real email. Set `CHROME_PATH` to use a different Chromium-based browser.
 | `src/lib/auth.ts` | `getCurrentUser()` / `requireUser()` / `requireVerifiedUser()`: the only way pages and actions read the session |
 | `src/lib/verification.ts` | Issues, emails and checks verification codes |
 | `src/lib/email.ts` | Sends email through Resend |
-| `src/lib/seller-contact.ts` | The only way to read a seller's email/phone; returns nothing for unverified viewers |
+| `src/lib/contact.ts` | Contact-detail rules (phone, email, handles, preferred method) and who may see them; shared by the form and the listing page |
+| `src/lib/seller-contact.ts` | The only way a listing's contact details reach a page; decided per viewer on the server |
 | `src/lib/session*.ts` | Signed JWT in an httpOnly cookie, backed by a revocable `Session` row |
 | `src/lib/rate-limit.ts`, `src/lib/client-ip.ts` | Rate limits, and finding the client IP without trusting forged headers |
 | `src/lib/config.ts`, `src/instrumentation.ts` | Production config checks at startup |

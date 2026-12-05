@@ -41,7 +41,7 @@ export async function verifyEmail(prev: VerifyState, formData: FormData): Promis
   }
 
   const code = String(formData.get("otp") ?? "").replace(/\s/g, "");
-  const result = await verifyEmailCode(user.id, code);
+  const result = await verifyEmailCode(user.email, code);
   if (result.ok) {
     // The shared header still shows "Verify email"; re-render it.
     refresh();
@@ -82,13 +82,11 @@ export async function resendVerificationCode(): Promise<ResendState> {
     };
   }
 
-  const result = await issueVerificationCode(user.id);
+  const result = await issueVerificationCode(user.email);
   if (result.ok) {
     return { message: "We've sent a new code. Older codes no longer work.", resendIn: result.resendIn, at };
   }
   switch (result.reason) {
-    case "already_verified":
-      redirect("/");
     case "cooldown":
       return { error: "Please wait before asking for another code.", resendIn: result.resendIn, at };
     case "rate_limited":

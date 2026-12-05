@@ -1,143 +1,139 @@
 "use server";
 
-import bcrypt from "bcryptjs";
 import { createHash } from "node:crypto";
+import { refresh } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { Prisma } from "@/generated/prisma/client";
-import { isCampusEmail } from "@/lib/config";
-import { db } from "@/lib/db";
+import { allowedDomains, isCampusEmail } from "@/lib/config";
 import { requireUser } from "@/lib/auth";
-import { normalizePhone } from "@/lib/phone";
-import { limitByIp, reset, waitMessage } from "@/lib/rate-limit";
+import { hit, limitByIp, reset, waitMessage } from "@/lib/rate-limit";
 import { safeNextPath } from "@/lib/safe-next";
 import { createSession, deleteSession, revokeAllSessions } from "@/lib/session";
-import { issueVerificationCode } from "@/lib/verification";
+import { issueVerificationCode, MAX_ATTEMPTS, maskEmail, verifyEmailCode } from "@/lib/verification";
 
-export type FormState = {
+/** The "enter the code" step, shown once a code has been sent. */
+export type CodeStep = {
+  email: string;
+  maskedEmail: string;
+  /** Seconds until another code can be sent. */
+  resendIn: number;
+  /** Changes on every response so the countdown restarts. */
+  at: number;
+  notice?: string;
   error?: string;
-  fieldErrors?: Record<string, string[] | undefined>;
-  values?: Record<string, string>;
+};
+
+export type EmailState = {
+  error?: string;
+  values?: { email: string };
+  code?: CodeStep;
 } | undefined;
 
-const BCRYPT_COST = 12;
-
-/** Where to send someone who still has to verify, keeping their destination. */
-function verifyPath(next: string, extra = "") {
-  const params = new URLSearchParams();
-  if (next !== "/") params.set("next", next);
-  if (extra) params.set("sent", extra);
-  const qs = params.toString();
-  return qs ? `/verify-email?${qs}` : "/verify-email";
-}
+export type CodeState = {
+  error?: string;
+  /** Changes on every failed attempt so the code boxes reset. */
+  attempt?: number;
+  /** Set once the code is accepted and the session exists. */
+  signedIn?: { next: string; welcome: boolean };
+} | undefined;
 
 /** Rate-limit key for an email, so counters don't store addresses. */
 function accountKey(email: string) {
   return createHash("sha256").update(email).digest("base64url").slice(0, 22);
 }
 
-// A real bcrypt hash to compare against when the email has no account, so
-// both cases take the same time and don't reveal which emails are registered.
-let dummyHash: Promise<string> | undefined;
-const getDummyHash = () => (dummyHash ??= bcrypt.hash("no-such-account", BCRYPT_COST));
-
-const signupSchema = z.object({
-  name: z.string().trim().min(2, "Enter your name").max(60, "Keep your name under 60 characters"),
-  email: z
-    .email("Enter a valid email address")
-    .trim()
-    .toLowerCase()
-    .refine(isCampusEmail, "Use your campus email address"),
-  password: z
-    .string()
-    .min(8, "Use at least 8 characters")
-    .refine((p) => Buffer.byteLength(p) <= 72, "Use at most 72 characters"),
-  phone: z
-    .string()
-    .trim()
-    .refine((p) => p === "" || normalizePhone(p) !== null, "Enter a 10-digit mobile number, or + and a country code")
-    .optional(),
-  hostel: z.string().trim().max(40, "Keep this under 40 characters").optional(),
-});
-
-export async function signup(_: FormState, formData: FormData): Promise<FormState> {
-  const raw = {
-    name: String(formData.get("name") ?? ""),
-    email: String(formData.get("email") ?? ""),
-    password: String(formData.get("password") ?? ""),
-    phone: String(formData.get("phone") ?? ""),
-    hostel: String(formData.get("hostel") ?? ""),
-  };
-  // Echo back what the user typed, except the password.
-  const values = { name: raw.name, email: raw.email, phone: raw.phone, hostel: raw.hostel };
-
-  const limited = await limitByIp("signup:ip");
-  if (!limited.ok) {
-    return { error: `Too many sign-ups from your network. Try again in ${waitMessage(limited.retryAfter)}.`, values };
+/** Lower-cased campus email, or the reason it isn't one. Checked on the server, always. */
+function parseCampusEmail(raw: string): { email: string } | { error: string } {
+  const parsed = z.email().safeParse(raw.trim().toLowerCase());
+  if (!parsed.success) return { error: "Enter a valid email address." };
+  if (!isCampusEmail(parsed.data)) {
+    const domain = allowedDomains()[0];
+    return { error: `Use your BITS email address${domain ? ` (…@${domain})` : ""}.` };
   }
-
-  const parsed = signupSchema.safeParse(raw);
-  if (!parsed.success) {
-    return { fieldErrors: z.flattenError(parsed.error).fieldErrors, values };
-  }
-
-  const { name, email, password, phone, hostel } = parsed.data;
-  const taken = { fieldErrors: { email: ["An account with this email already exists. Log in instead."] }, values };
-  const existing = await db.user.findUnique({ where: { email }, select: { id: true } });
-  if (existing) return taken;
-
-  let user: { id: string };
-  try {
-    user = await db.user.create({
-      data: {
-        name,
-        email,
-        passwordHash: await bcrypt.hash(password, BCRYPT_COST),
-        phone: normalizePhone(phone),
-        hostel: hostel || null,
-        emailVerified: false,
-      },
-      select: { id: true },
-    });
-  } catch (error) {
-    // Two sign-ups with the same email at once: the unique index stops the second.
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") return taken;
-    throw error;
-  }
-  await createSession(user.id);
-
-  const issued = await issueVerificationCode(user.id);
-  const next = safeNextPath(formData.get("next"));
-  redirect(verifyPath(next, issued.ok ? "" : "failed"));
+  return { email: parsed.data };
 }
 
-export async function login(_: FormState, formData: FormData): Promise<FormState> {
-  const email = String(formData.get("email") ?? "").trim().toLowerCase();
-  const password = String(formData.get("password") ?? "");
+/**
+ * Step 1 (and "resend"): email a six-digit code to a campus address. Works
+ * the same whether or not the student has an account yet.
+ */
+export async function requestCode(_: EmailState, formData: FormData): Promise<EmailState> {
+  const raw = String(formData.get("email") ?? "");
+  const values = { email: raw };
 
-  const limited = await limitByIp("login:ip", [["login:account", accountKey(email)]]);
+  const ipLimited = await limitByIp("login:ip");
+  if (!ipLimited.ok) {
+    return { error: `Too many attempts from your network. Try again in ${waitMessage(ipLimited.retryAfter)}.`, values };
+  }
+  const parsed = parseCampusEmail(raw);
+  if ("error" in parsed) return { error: parsed.error, values };
+  const { email } = parsed;
+
+  const accountLimited = await hit("login:account", accountKey(email));
+  if (!accountLimited.ok) {
+    return { error: `Too many attempts for this email. Try again in ${waitMessage(accountLimited.retryAfter)}.`, values };
+  }
+
+  const issued = await issueVerificationCode(email);
+  const step = { email, maskedEmail: maskEmail(email), at: Date.now(), resendIn: issued.resendIn };
+  if (issued.ok) return { code: step, values };
+  switch (issued.reason) {
+    case "cooldown":
+      return { code: { ...step, notice: "We sent you a code a moment ago. Check your inbox and spam folder." }, values };
+    case "rate_limited":
+      return {
+        code: { ...step, error: "You've asked for a lot of codes. Use the latest one we sent, or try again later." },
+        values,
+      };
+    case "send_failed":
+      return {
+        code: {
+          ...step,
+          error: "We couldn't send the email just now. Please try again in a moment, or contact the site admin if this keeps happening.",
+        },
+        values,
+      };
+  }
+}
+
+/**
+ * Step 2: check the code. On success the account is found or created,
+ * marked verified, and signed in on this device.
+ */
+export async function verifyCode(prev: CodeState, formData: FormData): Promise<CodeState> {
+  const attempt = (prev?.attempt ?? 0) + 1;
+  const limited = await limitByIp("otp-verify:ip");
   if (!limited.ok) {
-    return {
-      error: `Too many sign-in attempts. Try again in ${waitMessage(limited.retryAfter)}.`,
-      values: { email },
-    };
+    return { error: `Too many attempts from your network. Try again in ${waitMessage(limited.retryAfter)}.`, attempt };
   }
 
-  const user = await db.user.findUnique({
-    where: { email },
-    select: { id: true, passwordHash: true, emailVerified: true },
-  });
-  const valid = await bcrypt.compare(password, user?.passwordHash ?? (await getDummyHash()));
-  if (!user || !valid) {
-    return { error: "Wrong email or password", values: { email } };
-  }
+  // The email only says which code to check; the code itself is the proof.
+  const parsed = parseCampusEmail(String(formData.get("email") ?? ""));
+  if ("error" in parsed) return { error: parsed.error, attempt };
+  const code = String(formData.get("otp") ?? "").replace(/\s/g, "");
 
-  await reset("login:account", accountKey(email));
-  await createSession(user.id);
-  const next = safeNextPath(formData.get("next"));
-  // Unverified users can still sign in and browse; the verify page explains
-  // what they're missing and offers to send a code.
-  redirect(user.emailVerified ? next : verifyPath(next));
+  const result = await verifyEmailCode(parsed.email, code);
+  if (result.ok) {
+    await reset("login:account", accountKey(parsed.email));
+    await createSession(result.userId);
+    refresh(); // the header and pages now show the signed-in student
+    return { signedIn: { next: safeNextPath(formData.get("next")), welcome: result.created } };
+  }
+  switch (result.reason) {
+    case "malformed":
+      return { error: "Enter the 6-digit code from the email.", attempt };
+    case "incorrect":
+      return {
+        error: `That code isn't right. ${result.attemptsLeft} ${result.attemptsLeft === 1 ? "try" : "tries"} left.`,
+        attempt,
+      };
+    case "expired":
+      return { error: "This code has expired. Send yourself a new one.", attempt };
+    case "too_many_attempts":
+      return { error: `Too many incorrect tries (${MAX_ATTEMPTS}). Send yourself a new code.`, attempt };
+    case "no_code":
+      return { error: "There's no active code for this email. Send yourself a new one.", attempt };
+  }
 }
 
 export async function logout() {

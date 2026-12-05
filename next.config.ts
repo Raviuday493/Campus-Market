@@ -32,6 +32,10 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // There is no separate sign-up any more; old links land on the welcome screen.
+  async redirects() {
+    return [{ source: "/signup", destination: "/login", permanent: false }];
+  },
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },

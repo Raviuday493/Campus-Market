@@ -5,19 +5,24 @@ import { useActionState, useEffect, useRef, useState } from "react";
 import { resendVerificationCode, verifyEmail } from "@/app/actions/verification";
 import { OtpInput } from "./otp-input";
 
-function useCountdown(seconds: number, startedAt: number) {
+/**
+ * Counts down `seconds`, restarting whenever `resetKey` changes. Timed from
+ * when this browser got the response, so a phone whose clock is off by a few
+ * minutes still shows the right wait.
+ */
+export function useCountdown(seconds: number, resetKey: unknown) {
   const [left, setLeft] = useState(seconds);
   useEffect(() => {
-    const end = startedAt + seconds * 1000;
+    const end = Date.now() + seconds * 1000;
     const tick = () => setLeft(Math.max(0, Math.ceil((end - Date.now()) / 1000)));
     tick();
     const timer = setInterval(tick, 250);
     return () => clearInterval(timer);
-  }, [seconds, startedAt]);
+  }, [seconds, resetKey]);
   return left;
 }
 
-function formatWait(s: number) {
+export function formatWait(s: number) {
   return s > 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${s}s`;
 }
 

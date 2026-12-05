@@ -12,7 +12,7 @@ model User {
   id            String             @id @default(cuid())
   email         String             @unique
   name          String
-  passwordHash  String
+  passwordHash  String? /// Unused since sign-in moved to email codes; kept for older accounts.
   phone         String?
   hostel        String?
   emailVerified Boolean            @default(false)
@@ -46,6 +46,28 @@ model RateLimit {
 
 /// The one active email OTP for a user. Issuing a new code overwrites the row,
 /// which invalidates the previous code; a successful verification deletes it.
+/// The current sign-in code for an email address. Keyed by email, not user,
+/// so a first-time student can get a code before their account exists; the
+/// account is created when the code is verified.
+model EmailCode {
+  id          String   @id @default(cuid())
+  email       String   @unique
+  /// HMAC-SHA256 of the code, keyed with a server secret. Never the code itself.
+  otpHash     String
+  expiresAt   DateTime
+  /// Attempts made against the current code.
+  attempts    Int      @default(0)
+  /// When the current code was sent; drives the resend cooldown.
+  lastSentAt  DateTime @default(now())
+  /// Codes sent in the current rate-limit window.
+  sendCount   Int      @default(1)
+  windowStart DateTime @default(now())
+  createdAt   DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
+/// Superseded by EmailCode (codes are now per email); kept so no data is dropped.
 model EmailVerification {
   id          String   @id @default(cuid())
   userId      String   @unique
@@ -86,6 +108,25 @@ enum ListingStatus {
   SOLD
 }
 
+/// How a buyer should reach the seller. Must match a contact that was filled in.
+enum ContactMethod {
+  PHONE
+  WHATSAPP
+  EMAIL
+  TELEGRAM
+  OTHER
+}
+
+/// Who may see this listing's contact details. AFTER_ACCEPT is the default.
+enum ContactVisibility {
+  /// Only a buyer whose purchase request the seller has accepted.
+  AFTER_ACCEPT
+  /// Shown on the listing to signed-in, verified BITS students.
+  PUBLIC
+  /// Never shown; buyers reach the seller only through in-app chat.
+  CHAT_ONLY
+}
+
 model Listing {
   id          String        @id @default(cuid())
   title       String
@@ -95,6 +136,13 @@ model Listing {
   condition   Condition
   status      ListingStatus @default(ACTIVE)
   images      String[] // file names under /uploads
+  // Contact details for this listing. Null means the seller gave none.
+  contactPhone      String? // E.164, e.g. +919876543210
+  contactEmail      String?
+  /// Other handles: [{ "kind": "TELEGRAM" | "INSTAGRAM" | "OTHER", "handle": "..." }], at most 3.
+  contactOther      Json?
+  preferredContact  ContactMethod?
+  contactVisibility ContactVisibility @default(AFTER_ACCEPT)
   sellerId    String
   seller      User          @relation(fields: [sellerId], references: [id], onDelete: Cascade)
   createdAt   DateTime      @default(now())

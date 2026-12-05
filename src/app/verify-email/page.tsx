@@ -29,7 +29,7 @@ async function VerifyPanel({
   const user = await requireUser(`/verify-email${next !== "/" ? `?next=${encodeURIComponent(next)}` : ""}`);
   if (user.emailVerified) redirect(next);
 
-  const status = await getVerificationStatus(user.id);
+  const status = await getVerificationStatus(user.email);
   return (
     <VerifyEmailForm
       maskedEmail={maskEmail(user.email)}

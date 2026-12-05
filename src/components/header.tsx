@@ -37,14 +37,9 @@ async function AccountArea() {
   const user = await getCurrentUser();
   if (!user) {
     return (
-      <>
-        <Link href="/login" className="btn-secondary px-3 sm:px-4">
-          Log in
-        </Link>
-        <Link href="/signup" className="hidden px-2 py-2 font-medium text-stone-600 hover:text-stone-900 sm:inline">
-          Sign up
-        </Link>
-      </>
+      <Link href="/login" className="btn-secondary px-3 sm:px-4">
+        Sign in
+      </Link>
     );
   }
   return <UserMenu name={user.name} email={user.email} verified={user.emailVerified} />;

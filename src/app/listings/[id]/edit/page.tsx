@@ -4,6 +4,7 @@ import { Suspense } from "react";
 import { updateListing } from "@/app/actions/listings";
 import { ListingForm } from "@/components/listing-form";
 import { requireVerifiedUser } from "@/lib/auth";
+import { readStoredOthers } from "@/lib/contact";
 import { db } from "@/lib/db";
 import { photo } from "@/lib/photo";
 
@@ -32,6 +33,13 @@ async function EditForm({ params }: { params: PageProps<"/listings/[id]/edit">["
     <ListingForm
       action={updateListing.bind(null, listing.id)}
       submitLabel="Save changes"
+      contact={{
+        phone: listing.contactPhone ?? "",
+        email: listing.contactEmail ?? "",
+        preferred: listing.preferredContact ?? "",
+        visibility: listing.contactVisibility,
+        others: readStoredOthers(listing.contactOther),
+      }}
       initial={{
         title: listing.title,
         description: listing.description,

@@ -6,10 +6,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import bcrypt from "bcryptjs";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { PrismaClient } from "@/generated/prisma/client";
 import { startApp } from "../helpers/app-server";
+import { loginWithCode, typeCode } from "../helpers/browser-auth";
 import { MOCK_CLOUD, startMockCloudinary } from "../helpers/mock-cloudinary";
 
 assertTestDatabase();
@@ -30,8 +30,8 @@ let browser: Browser;
 let tmp: string;
 const cdnRequests: string[] = [];
 
-const seller = { name: "Asha Seller", email: `journey.seller@${CAMPUS_DOMAIN}`, password: "seller-pass-123", phone: "98765 01234" };
-const buyer = { name: "Ravi Buyer", email: `journey.buyer@${CAMPUS_DOMAIN}`, password: "buyer-pass-123" };
+const seller = { name: "Asha Seller", email: `journey.seller@${CAMPUS_DOMAIN}`, phone: "98765 01234" };
+const buyer = { name: "Ravi Buyer", email: `journey.buyer@${CAMPUS_DOMAIN}` };
 const TITLE = "Cosmos bicycle with lock and lights";
 let listingId = "";
 let sellerPage: Page;
@@ -52,14 +52,7 @@ async function go(page: Page, p: string) {
   await page.waitForLoadState("networkidle");
 }
 
-async function login(page: Page, s: { email: string; password: string }) {
-  await go(page, "/login");
-  await page.fill("#email", s.email);
-  await page.fill("#password", s.password);
-  await page.click('form button[type="submit"]');
-  await page.waitForURL((u) => !u.pathname.startsWith("/login"));
-  await page.waitForLoadState("networkidle");
-}
+const login = (page: Page, s: { email: string }) => loginWithCode(page, B, s.email, app.mock.latestCode);
 
 /** Reads a JPEG's pixel size from its SOF marker. */
 function jpegSize(buf: Buffer) {
@@ -106,7 +99,7 @@ async function cameraPhoto(page: Page) {
 }
 
 before(async () => {
-  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit" CASCADE`);
+  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit", "EmailCode" CASCADE`);
   cloud = await startMockCloudinary();
   app = await startApp(PORT, cloud.env);
   browser = await chromium.launch(
@@ -115,7 +108,7 @@ before(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cm-journey-"));
   // The second student already has a verified account.
   await db.user.create({
-    data: { name: buyer.name, email: buyer.email, passwordHash: await bcrypt.hash(buyer.password, 4), emailVerified: true },
+    data: { name: buyer.name, email: buyer.email, emailVerified: true },
   });
 });
 
@@ -123,7 +116,7 @@ after(async () => {
   await browser?.close();
   await app?.stop();
   await cloud?.close();
-  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit" CASCADE`);
+  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit", "EmailCode" CASCADE`);
   await db.$disconnect();
   if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -138,26 +131,25 @@ describe("launch journey (production configuration, phone screen)", () => {
     await go(sellerPage, "/signup");
     await sellerPage.fill("#name", seller.name);
     await sellerPage.fill("#email", seller.email);
-    await sellerPage.fill("#password", seller.password);
     await sellerPage.fill("#phone", seller.phone);
     await sellerPage.click('form button[type="submit"]');
-    await sellerPage.waitForURL(/\/verify-email/);
+    await sellerPage.getByLabel("Digit 1 of 6").waitFor();
 
     const email = app.mock.sentTo(seller.email);
     assert.equal(email.length, 1);
     assert.equal(email[0].subject, "Verify your Campus Marketplace email");
-    await sellerPage.getByLabel("Digit 1 of 6").click();
-    await sellerPage.keyboard.type(app.mock.latestCode(seller.email), { delay: 20 });
+    await typeCode(sellerPage, app.mock.latestCode(seller.email));
     await sellerPage.waitForURL(`${B}/`);
     assert.equal((await db.user.findUniqueOrThrow({ where: { email: seller.email } })).emailVerified, true);
   });
 
-  test("5. the student logs out and logs back in", async () => {
+  test("5. the student logs out and logs back in with just their email and a code", async () => {
     await sellerPage.getByRole("button", { name: /^Account menu for / }).click();
     await sellerPage.getByRole("button", { name: "Log out", exact: true }).click();
     await sellerPage.getByRole("link", { name: "Log in" }).waitFor();
     await login(sellerPage, seller);
     assert.equal(new URL(sellerPage.url()).pathname, "/");
+    assert.equal(app.mock.sentTo(seller.email).at(-1)!.subject, "Your Campus Marketplace sign-in code");
   });
 
   test("6. the student posts a listing with a phone photo; it is shrunk, stripped of GPS data and stored on Cloudinary", async () => {

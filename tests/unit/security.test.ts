@@ -13,10 +13,10 @@ import { signSession, verifySession } from "@/lib/session-token";
 assertTestDatabase();
 
 before(async () => {
-  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit" CASCADE`);
+  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit", "EmailCode" CASCADE`);
 });
 after(async () => {
-  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit" CASCADE`);
+  await db.$executeRawUnsafe(`TRUNCATE "User", "RateLimit", "EmailCode" CASCADE`);
   await db.$disconnect();
 });
 
@@ -50,10 +50,10 @@ describe("rate limiter", () => {
   });
 
   test("parallel requests can't exceed the limit", async () => {
-    const { limit } = RULES["signup:ip"];
-    const results = await Promise.all(Array.from({ length: limit * 2 }, () => hit("signup:ip", "1.2.3.4")));
+    const { limit } = RULES["otp-send:ip"];
+    const results = await Promise.all(Array.from({ length: limit * 2 }, () => hit("otp-send:ip", "1.2.3.4")));
     assert.equal(results.filter((r) => r.ok).length, limit);
-    const row = await db.rateLimit.findUniqueOrThrow({ where: { key: "signup:ip:1.2.3.4" } });
+    const row = await db.rateLimit.findUniqueOrThrow({ where: { key: "otp-send:ip:1.2.3.4" } });
     assert.equal(row.count, limit * 2);
   });
 

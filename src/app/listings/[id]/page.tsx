@@ -1,15 +1,17 @@
 import type { Metadata } from "next";
 import Image from "next/image";
+import type { Listing } from "@/generated/prisma/client";
 import { photo } from "@/lib/photo";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 import { ListingOwnerActions } from "@/components/listing-owner-actions";
 import { getCurrentUser } from "@/lib/auth";
+import { type ContactMethodKey, handleLink } from "@/lib/contact";
 import { db } from "@/lib/db";
 import { CATEGORIES, CONDITIONS, formatPrice, timeAgo } from "@/lib/listing-options";
-import { whatsappLink } from "@/lib/phone";
-import { getSellerContact } from "@/lib/seller-contact";
+import { normalizePhone, whatsappLink } from "@/lib/phone";
+import { type ListingContact, listingContact } from "@/lib/seller-contact";
 
 export const metadata: Metadata = { title: "Listing" };
 
@@ -34,7 +36,7 @@ async function ListingDetail({ params }: { params: Params }) {
   const listing = await db.listing.findUnique({
     where: { id },
     include: {
-      // Contact details are loaded separately, only for verified viewers.
+      // Contact details are decided per viewer in listingContact(), never loaded for display here.
       seller: { select: { id: true, name: true } },
     },
   });
@@ -119,11 +121,7 @@ async function ListingDetail({ params }: { params: Params }) {
   );
 }
 
-async function SellerPanel({
-  listing,
-}: {
-  listing: { id: string; title: string; status: "ACTIVE" | "SOLD"; seller: { id: string; name: string } };
-}) {
+async function SellerPanel({ listing }: { listing: Listing & { seller: { id: string; name: string } } }) {
   const user = await getCurrentUser();
   const { seller } = listing;
   const next = `/listings/${listing.id}`;
@@ -151,55 +149,123 @@ async function SellerPanel({
     );
   }
 
-  if (!user) {
+  const { access, contact } = await listingContact(listing);
+
+  if (access.kind === "private") {
     return (
-      <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm">
-        <p className="font-medium">Interested?</p>
-        <p className="mt-1 text-stone-500">Log in with your campus email to contact {seller.name}.</p>
+      <Notice title="Interested?">This seller keeps their contact details private.</Notice>
+    );
+  }
+  if (access.kind === "after_accept") {
+    return (
+      <Notice title="Interested?">
+        The seller shares contact details after accepting a buyer&apos;s request.
+      </Notice>
+    );
+  }
+  if (access.kind === "sign_in") {
+    return (
+      <Notice title="Interested?" body={`Log in with your campus email to contact ${seller.name}.`}>
         <Link href={`/login?next=${encodeURIComponent(next)}`} className="btn-primary mt-3">
           Log in to contact
         </Link>
-      </div>
+      </Notice>
     );
   }
-
-  if (!user.emailVerified) {
+  if (access.kind === "verify") {
     return (
-      <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm">
-        <p className="font-medium">Interested?</p>
-        <p className="mt-1 text-stone-600">
-          Verify your campus email to see the seller&apos;s contact details.
-        </p>
+      <Notice title="Interested?" body="Verify your campus email to see the seller's contact details.">
         <Link href={`/verify-email?next=${encodeURIComponent(next)}`} className="btn-primary mt-3">
           Verify email
         </Link>
-      </div>
+      </Notice>
     );
   }
-
-  const contact = await getSellerContact(listing.id);
   if (!contact) return null;
+  return <ContactOptions sellerName={seller.name} title={listing.title} contact={contact} />;
+}
 
-  const message = `Hi ${seller.name}, I'm interested in "${listing.title}" on Campus Marketplace. Is it still available?`;
-  const whatsapp = whatsappLink(contact.phone, message);
-
+function Notice({ title, body, children }: { title: string; body?: string; children?: React.ReactNode }) {
   return (
     <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm">
-      <p className="font-medium">Contact {seller.name}</p>
-      {contact.hostel && <p className="text-stone-500">{contact.hostel}</p>}
-      <div className="mt-3 flex flex-wrap gap-2">
-        {whatsapp && (
-          <a href={whatsapp} target="_blank" rel="noopener noreferrer" className="btn-primary">
-            WhatsApp
-          </a>
-        )}
-        <a
-          href={`mailto:${contact.email}?subject=${encodeURIComponent(listing.title)}&body=${encodeURIComponent(message)}`}
-          className={whatsapp ? "btn-secondary" : "btn-primary"}
-        >
-          Email
-        </a>
-      </div>
+      <p className="font-medium">{title}</p>
+      {body && <p className="mt-1 text-stone-600">{body}</p>}
+      {children}
+    </div>
+  );
+}
+
+type Option = { key: string; method: ContactMethodKey; label: string; href?: string };
+
+/** Only the contact methods the seller actually filled in, preferred one first. */
+function contactOptions(sellerName: string, title: string, contact: ListingContact): Option[] {
+  const message = `Hi ${sellerName}, I'm interested in "${title}" on Campus Marketplace. Is it still available?`;
+  const options: Option[] = [];
+  const phone = normalizePhone(contact.phone);
+  if (phone) {
+    options.push({ key: "PHONE", method: "PHONE", label: "Call", href: `tel:${phone}` });
+    const whatsapp = whatsappLink(phone, message);
+    if (whatsapp) options.push({ key: "WHATSAPP", method: "WHATSAPP", label: "WhatsApp", href: whatsapp });
+  }
+  if (contact.email) {
+    options.push({
+      key: "EMAIL",
+      method: "EMAIL",
+      label: "Email",
+      href: `mailto:${contact.email}?subject=${encodeURIComponent(title)}&body=${encodeURIComponent(message)}`,
+    });
+  }
+  for (const other of contact.others) {
+    const href = handleLink(other);
+    if (other.kind === "TELEGRAM") {
+      options.push({ key: `t-${other.handle}`, method: "TELEGRAM", label: `Telegram @${other.handle}`, href: href ?? undefined });
+    } else if (other.kind === "INSTAGRAM") {
+      options.push({ key: `i-${other.handle}`, method: "OTHER", label: `Instagram @${other.handle}`, href: href ?? undefined });
+    } else {
+      // Free text is shown as plain text only, never turned into a link.
+      options.push({ key: `o-${other.handle}`, method: "OTHER", label: `Other: ${other.handle}` });
+    }
+  }
+  const rank = (o: Option) => (o.method === contact.preferred ? 0 : 1);
+  return options.sort((a, b) => rank(a) - rank(b));
+}
+
+function ContactOptions({ sellerName, title, contact }: { sellerName: string; title: string; contact: ListingContact }) {
+  const options = contactOptions(sellerName, title, contact);
+  if (options.length === 0) {
+    return <Notice title={`Contact ${sellerName}`}>The seller hasn&apos;t added a contact method yet.</Notice>;
+  }
+  return (
+    <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm">
+      <p className="font-medium">Contact {sellerName}</p>
+      <ul className="mt-3 flex flex-wrap gap-2">
+        {options.map((option) => {
+          const preferred = option.method === contact.preferred;
+          const className = preferred ? "btn-primary" : "btn-secondary";
+          const badge = preferred ? <span className="ml-1 text-xs opacity-80">(preferred)</span> : null;
+          if (!option.href) {
+            return (
+              <li key={option.key} className="rounded-lg border border-stone-300 px-3 py-2">
+                {option.label}
+                {badge}
+              </li>
+            );
+          }
+          const external = option.href.startsWith("https://");
+          return (
+            <li key={option.key}>
+              <a
+                href={option.href}
+                className={className}
+                {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+              >
+                {option.label}
+                {badge}
+              </a>
+            </li>
+          );
+        })}
+      </ul>
     </div>
   );
 }

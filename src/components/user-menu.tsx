@@ -78,6 +78,9 @@ export function UserMenu({ name, email, verified }: { name: string; email: strin
                 Verify your email
               </Link>
             )}
+            <Link href="/account" className={item}>
+              Your profile
+            </Link>
             <Link href="/my-listings" className={item}>
               My listings
             </Link>

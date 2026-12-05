@@ -3,11 +3,13 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
+import { Prisma } from "@/generated/prisma/client";
 import { requireUser, requireVerifiedUser } from "@/lib/auth";
+import { type ContactInput, parseContact } from "@/lib/contact";
 import { db } from "@/lib/db";
 import { CATEGORIES, CONDITIONS } from "@/lib/listing-options";
 import { deleteImages, MAX_IMAGES, pickImageFiles, saveImages } from "@/lib/uploads";
-import type { FormState } from "./auth";
+import type { FormState } from "@/lib/form-state";
 
 const listingSchema = z.object({
   title: z
@@ -55,12 +57,52 @@ function readFields(formData: FormData) {
   };
 }
 
+/** The contact fields as typed, echoed back when the form is refilled. */
+function readContactValues(formData: FormData) {
+  return {
+    phone: String(formData.get("phone") ?? ""),
+    email: String(formData.get("email") ?? ""),
+    preferredContact: String(formData.get("preferredContact") ?? ""),
+    contactVisibility: String(formData.get("contactVisibility") ?? ""),
+  };
+}
+
+function readContact(formData: FormData) {
+  const values = readContactValues(formData);
+  return parseContact({
+    phone: values.phone,
+    email: values.email,
+    preferred: values.preferredContact,
+    visibility: values.contactVisibility,
+    kinds: formData.getAll("otherKind").map(String),
+    handles: formData.getAll("otherHandle").map(String),
+  });
+}
+
+/** The listing columns that hold contact details, from validated input. */
+function contactColumns(contact: ContactInput) {
+  return {
+    contactPhone: contact.phone,
+    contactEmail: contact.email,
+    contactOther: contact.others.length > 0 ? contact.others : Prisma.DbNull,
+    preferredContact: contact.preferred,
+    contactVisibility: contact.visibility,
+  };
+}
+
 export async function createListing(_: FormState, formData: FormData): Promise<FormState> {
   const user = await requireVerifiedUser("/sell");
-  const values = readFields(formData);
+  const values = { ...readFields(formData), ...readContactValues(formData) };
   const parsed = listingSchema.safeParse(values);
-  if (!parsed.success) {
-    return { fieldErrors: z.flattenError(parsed.error).fieldErrors, values };
+  const contact = readContact(formData);
+  if (!parsed.success || !contact.ok) {
+    return {
+      fieldErrors: {
+        ...(parsed.success ? {} : z.flattenError(parsed.error).fieldErrors),
+        ...(contact.ok ? {} : contact.fieldErrors),
+      },
+      values,
+    };
   }
 
   const files = pickImageFiles(formData);
@@ -73,7 +115,7 @@ export async function createListing(_: FormState, formData: FormData): Promise<F
   let listing: { id: string };
   try {
     listing = await db.listing.create({
-      data: { ...parsed.data, images: saved.names, sellerId: user.id },
+      data: { ...parsed.data, ...contactColumns(contact.data), images: saved.names, sellerId: user.id },
       select: { id: true },
     });
   } catch (error) {
@@ -103,10 +145,17 @@ export async function updateListing(
 ): Promise<FormState> {
   const listing = await ownedListing(id, { verified: true });
   const values = readFields(formData);
-  if (!listing) return { error: GONE, values };
+  if (!listing) return { error: GONE, values: { ...values, ...readContactValues(formData) } };
   const parsed = listingSchema.safeParse(values);
-  if (!parsed.success) {
-    return { fieldErrors: z.flattenError(parsed.error).fieldErrors, values };
+  const contact = readContact(formData);
+  if (!parsed.success || !contact.ok) {
+    return {
+      fieldErrors: {
+        ...(parsed.success ? {} : z.flattenError(parsed.error).fieldErrors),
+        ...(contact.ok ? {} : contact.fieldErrors),
+      },
+      values: { ...values, ...readContactValues(formData) },
+    };
   }
 
   // Keep the photos the user didn't remove, then add any new ones.
@@ -123,7 +172,7 @@ export async function updateListing(
   try {
     await db.listing.update({
       where: { id: listing.id },
-      data: { ...parsed.data, images: [...kept, ...saved.names] },
+      data: { ...parsed.data, ...contactColumns(contact.data), images: [...kept, ...saved.names] },
     });
   } catch (error) {
     await deleteImages(saved.names);

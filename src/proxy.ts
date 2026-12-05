@@ -39,6 +39,7 @@ export const config = {
     { source: "/my-listings", missing: [{ type: "header", key: "next-action" }] },
     { source: "/listings/:id/edit", missing: [{ type: "header", key: "next-action" }] },
     { source: "/verify-email", missing: [{ type: "header", key: "next-action" }] },
+    { source: "/account", missing: [{ type: "header", key: "next-action" }] },
     {
       source: "/listings/:id",
       missing: [

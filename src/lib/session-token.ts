@@ -2,7 +2,7 @@
 import { SignJWT, jwtVerify } from "jose";
 
 export const SESSION_COOKIE = "session";
-export const SESSION_DAYS = 7;
+export const SESSION_DAYS = 30;
 
 /** `sid` names a row in the Session table; the server checks it on every request. */
 export type SessionPayload = { userId: string; sid: string };
