@@ -1,41 +1,51 @@
 "use client";
 
-import Link from "next/link";
 import { useState, useTransition } from "react";
 import { deleteListing, setListingSold } from "@/app/actions/listings";
+import { forgetDeviceListing } from "@/lib/device-listings";
 
 /**
- * Mark sold/available, edit and (optionally) delete. Failures, such as the
- * listing having been deleted in another tab, show a message instead of
- * breaking the page.
+ * Mark as Sold / available again, and delete, using the listing's private
+ * management token. Each change asks first and reports the result.
  */
 export function ListingOwnerActions({
   id,
+  token,
   sold,
   title,
-  showDelete = true,
-  size = "md",
 }: {
   id: string;
+  token: string;
   sold: boolean;
   title: string;
-  showDelete?: boolean;
-  size?: "sm" | "md";
 }) {
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
-  const small = size === "sm" ? "px-3 py-1.5 text-xs" : "";
+  const [notice, setNotice] = useState<string | null>(null);
 
-  function run(action: () => Promise<{ ok: boolean; error?: string }>) {
+  function run(action: () => Promise<{ ok: boolean; error?: string }>, success?: string) {
     setError(null);
+    setNotice(null);
     startTransition(async () => {
       try {
         const result = await action();
         if (!result.ok) setError(result.error ?? "Something went wrong. Please try again.");
+        else if (success) setNotice(success);
       } catch {
         setError("Couldn't reach the server. Check your connection and try again.");
       }
     });
+  }
+
+  function toggleSold() {
+    const question = sold
+      ? "Make this listing available again? It will appear on the marketplace."
+      : "Mark this as sold? It will be removed from the marketplace, but you can still see it here.";
+    if (!confirm(question)) return;
+    run(
+      () => setListingSold(id, token, !sold),
+      sold ? "This listing is available again." : "Your product has been marked as sold.",
+    );
   }
 
   return (
@@ -43,30 +53,34 @@ export function ListingOwnerActions({
       <div className="flex flex-wrap gap-2">
         <button
           type="button"
-          className={`${sold ? "btn-secondary" : "btn-primary"} ${small}`}
+          className={sold ? "btn-secondary" : "btn-primary"}
           disabled={pending}
-          aria-label={`${sold ? "Mark as available" : "Mark as sold"}: ${title}`}
-          onClick={() => run(() => setListingSold(id, !sold))}
+          aria-label={`${sold ? "Make available again" : "Mark as Sold"}: ${title}`}
+          onClick={toggleSold}
         >
-          {pending ? "Saving…" : sold ? "Mark as available" : "Mark as sold"}
+          {pending ? "Saving…" : sold ? "Make available again" : "Mark as Sold"}
         </button>
-        <Link href={`/listings/${id}/edit`} className={`btn-secondary ${small}`} aria-label={`Edit: ${title}`}>
-          Edit
-        </Link>
-        {showDelete && (
-          <button
-            type="button"
-            className={`btn-secondary text-red-600 ${small}`}
-            disabled={pending}
-            aria-label={`Delete: ${title}`}
-            onClick={() => {
-              if (confirm("Delete this listing? This can't be undone.")) run(() => deleteListing(id));
-            }}
-          >
-            Delete
-          </button>
-        )}
+        <button
+          type="button"
+          className="btn-secondary text-red-600"
+          disabled={pending}
+          aria-label={`Delete: ${title}`}
+          onClick={() => {
+            if (confirm("Delete this listing? This can't be undone.")) {
+              // A successful delete redirects, so forget the saved link first.
+              forgetDeviceListing(id);
+              run(() => deleteListing(id, token));
+            }
+          }}
+        >
+          Delete
+        </button>
       </div>
+      {notice && (
+        <p role="status" className="mt-2 text-sm font-medium text-emerald-700">
+          {notice}
+        </p>
+      )}
       {error && (
         <p role="alert" className="mt-2 text-sm text-red-600">
           {error}

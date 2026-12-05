@@ -8,6 +8,8 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+/// LEGACY: accounts are no longer used. The table is kept so existing rows are not dropped;
+/// dropping it needs an explicit decision (see the README's "Data kept from accounts").
 model User {
   id            String             @id @default(cuid())
   email         String             @unique
@@ -22,6 +24,7 @@ model User {
   sessions      Session[]
 }
 
+/// LEGACY: sessions are no longer used. Kept so no rows are dropped.
 /// One signed-in device. The session cookie carries this id; deleting the row
 /// signs that device out immediately, even if someone copied the cookie.
 model Session {
@@ -44,6 +47,7 @@ model RateLimit {
   @@index([windowStart])
 }
 
+/// LEGACY: sign-in codes are no longer used. Kept so no rows are dropped.
 /// The one active email OTP for a user. Issuing a new code overwrites the row,
 /// which invalidates the previous code; a successful verification deletes it.
 /// The current sign-in code for an email address. Keyed by email, not user,
@@ -67,7 +71,7 @@ model EmailCode {
   @@index([expiresAt])
 }
 
-/// Superseded by EmailCode (codes are now per email); kept so no data is dropped.
+/// LEGACY, unused. Superseded by EmailCode (codes are now per email); kept so no data is dropped.
 model EmailVerification {
   id          String   @id @default(cuid())
   userId      String   @unique
@@ -135,6 +139,8 @@ model Listing {
   category    Category
   condition   Condition
   status      ListingStatus @default(ACTIVE)
+  /// When the seller marked it sold. Null if it was never marked sold, or was sold before this was recorded.
+  soldAt      DateTime?
   images      String[] // file names under /uploads
   // Contact details for this listing. Null means the seller gave none.
   contactPhone      String? // E.164, e.g. +919876543210
@@ -143,12 +149,16 @@ model Listing {
   contactOther      Json?
   preferredContact  ContactMethod?
   contactVisibility ContactVisibility @default(AFTER_ACCEPT)
-  sellerId    String
-  seller      User          @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  /// Who posted it. Null for listings created without an account (the usual case now).
+  sellerId    String?
+  seller      User?         @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  /// SHA-256 of the private management token. The token itself is shown once, to the seller, and never stored.
+  managementTokenHash String?
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
 
   @@index([status, createdAt])
   @@index([category, status])
   @@index([sellerId])
+  @@index([managementTokenHash])
 }

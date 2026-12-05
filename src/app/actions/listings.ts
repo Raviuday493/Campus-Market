@@ -3,13 +3,13 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { Prisma } from "@/generated/prisma/client";
-import { requireUser, requireVerifiedUser } from "@/lib/auth";
-import { type ContactInput, parseContact } from "@/lib/contact";
+import { parseContactNumber } from "@/lib/contact";
 import { db } from "@/lib/db";
 import { CATEGORIES, CONDITIONS } from "@/lib/listing-options";
-import { deleteImages, MAX_IMAGES, pickImageFiles, saveImages } from "@/lib/uploads";
+import { limitByIp } from "@/lib/rate-limit";
+import { isManageTokenFormat, newManageToken, tokenMatches } from "@/lib/manage-token";
 import type { FormState } from "@/lib/form-state";
+import { deleteImages, MAX_IMAGES, pickImageFiles, saveImages } from "@/lib/uploads";
 
 const listingSchema = z.object({
   title: z
@@ -45,7 +45,8 @@ const listingSchema = z.object({
 
 export type OwnerActionResult = { ok: true } | { ok: false; error: string };
 
-const GONE = "This listing no longer exists, or isn't yours. Refresh the page to see the latest.";
+const NOT_FOUND =
+  "This link doesn't match a listing. Check that you copied the whole link, or the listing may have been deleted.";
 
 function readFields(formData: FormData) {
   return {
@@ -57,42 +58,24 @@ function readFields(formData: FormData) {
   };
 }
 
-/** The contact fields as typed, echoed back when the form is refilled. */
-function readContactValues(formData: FormData) {
-  return {
-    phone: String(formData.get("phone") ?? ""),
-    email: String(formData.get("email") ?? ""),
-    preferredContact: String(formData.get("preferredContact") ?? ""),
-    contactVisibility: String(formData.get("contactVisibility") ?? ""),
-  };
-}
-
+/** Every listing needs a contact number; it is checked here, not only in the browser. */
 function readContact(formData: FormData) {
-  const values = readContactValues(formData);
-  return parseContact({
-    phone: values.phone,
-    email: values.email,
-    preferred: values.preferredContact,
-    visibility: values.contactVisibility,
-    kinds: formData.getAll("otherKind").map(String),
-    handles: formData.getAll("otherHandle").map(String),
-  });
+  const result = parseContactNumber(String(formData.get("phone") ?? ""));
+  return result.ok
+    ? { ok: true as const, phone: result.value }
+    : { ok: false as const, fieldErrors: { phone: [result.error] } };
 }
 
-/** The listing columns that hold contact details, from validated input. */
-function contactColumns(contact: ContactInput) {
-  return {
-    contactPhone: contact.phone,
-    contactEmail: contact.email,
-    contactOther: contact.others.length > 0 ? contact.others : Prisma.DbNull,
-    preferredContact: contact.preferred,
-    contactVisibility: contact.visibility,
-  };
+function tooManyMessage(retryAfter: number) {
+  const minutes = Math.max(1, Math.ceil(retryAfter / 60));
+  return `Too many attempts from this connection. Try again in about ${minutes} minute${minutes === 1 ? "" : "s"}.`;
 }
 
 export async function createListing(_: FormState, formData: FormData): Promise<FormState> {
-  const user = await requireVerifiedUser("/sell");
-  const values = { ...readFields(formData), ...readContactValues(formData) };
+  const values = { ...readFields(formData), phone: String(formData.get("phone") ?? "") };
+  const limit = await limitByIp("create:ip");
+  if (!limit.ok) return { error: tooManyMessage(limit.retryAfter), values };
+
   const parsed = listingSchema.safeParse(values);
   const contact = readContact(formData);
   if (!parsed.success || !contact.ok) {
@@ -112,10 +95,17 @@ export async function createListing(_: FormState, formData: FormData): Promise<F
   const saved = await saveImages(files);
   if ("error" in saved) return { fieldErrors: { images: [saved.error] }, values };
 
+  const { token, hash } = newManageToken();
   let listing: { id: string };
   try {
     listing = await db.listing.create({
-      data: { ...parsed.data, ...contactColumns(contact.data), images: saved.names, sellerId: user.id },
+      data: {
+        ...parsed.data,
+        contactPhone: contact.phone,
+        contactVisibility: "PUBLIC",
+        managementTokenHash: hash,
+        images: saved.names,
+      },
       select: { id: true },
     });
   } catch (error) {
@@ -123,29 +113,36 @@ export async function createListing(_: FormState, formData: FormData): Promise<F
     throw error;
   }
   revalidatePath("/");
-  redirect(`/listings/${listing.id}`);
+  // The private management link. It is shown to the seller once, here, and is not stored anywhere else.
+  redirect(`/manage/${listing.id}/${token}?new=1`);
 }
 
 /**
- * Loads a listing only if the current user owns it, or null (deleted in
- * another tab, or someone else's). Editing requires a verified email; marking
- * sold and deleting don't, so unverified owners can still take listings down.
+ * Loads the listing a management token belongs to, or null. Every management
+ * action goes through here, so a wrong or missing token changes nothing.
  */
-async function ownedListing(id: unknown, { verified }: { verified: boolean }) {
-  const user = verified ? await requireVerifiedUser() : await requireUser();
-  if (typeof id !== "string") return null;
+async function managedListing(id: unknown, token: unknown) {
+  if (typeof id !== "string" || !isManageTokenFormat(token)) return null;
   const listing = await db.listing.findUnique({ where: { id } });
-  return listing && listing.sellerId === user.id ? listing : null;
+  return listing && tokenMatches(token, listing.managementTokenHash) ? listing : null;
 }
 
 export async function updateListing(
   id: string,
+  token: string,
   _: FormState,
   formData: FormData,
 ): Promise<FormState> {
-  const listing = await ownedListing(id, { verified: true });
-  const values = readFields(formData);
-  if (!listing) return { error: GONE, values: { ...values, ...readContactValues(formData) } };
+  const values = { ...readFields(formData), phone: String(formData.get("phone") ?? "") };
+  const limit = await limitByIp("manage:ip");
+  if (!limit.ok) return { error: tooManyMessage(limit.retryAfter), values };
+
+  const listing = await managedListing(id, token);
+  if (!listing) return { error: NOT_FOUND, values };
+  // A sold listing can't be edited, so it can't be published again by accident.
+  if (listing.status === "SOLD") {
+    return { error: "This listing is sold. Make it available again before editing it.", values };
+  }
   const parsed = listingSchema.safeParse(values);
   const contact = readContact(formData);
   if (!parsed.success || !contact.ok) {
@@ -154,11 +151,11 @@ export async function updateListing(
         ...(parsed.success ? {} : z.flattenError(parsed.error).fieldErrors),
         ...(contact.ok ? {} : contact.fieldErrors),
       },
-      values: { ...values, ...readContactValues(formData) },
+      values,
     };
   }
 
-  // Keep the photos the user didn't remove, then add any new ones.
+  // Keep the photos the seller didn't remove, then add any new ones.
   const keep = new Set(formData.getAll("keepImages").map(String));
   const kept = listing.images.filter((n) => keep.has(n));
   const removed = listing.images.filter((n) => !keep.has(n));
@@ -172,7 +169,7 @@ export async function updateListing(
   try {
     await db.listing.update({
       where: { id: listing.id },
-      data: { ...parsed.data, ...contactColumns(contact.data), images: [...kept, ...saved.names] },
+      data: { ...parsed.data, contactPhone: contact.phone, images: [...kept, ...saved.names] },
     });
   } catch (error) {
     await deleteImages(saved.names);
@@ -180,25 +177,63 @@ export async function updateListing(
   }
   await deleteImages(removed);
   revalidatePath("/");
-  redirect(`/listings/${id}`);
+  revalidatePath(`/listings/${id}`);
+  redirect(`/manage/${id}/${token}?saved=1`);
 }
 
-export async function setListingSold(id: string, sold: boolean): Promise<OwnerActionResult> {
-  const listing = await ownedListing(id, { verified: false });
-  if (!listing || typeof sold !== "boolean") return { ok: false, error: GONE };
-  await db.listing.update({
-    where: { id: listing.id },
-    data: { status: sold ? "SOLD" : "ACTIVE" },
+/**
+ * Marks a listing sold, or available again. It stays in the database and keeps
+ * its photos; it only leaves the public marketplace. The update only matches a
+ * listing in the other state, so repeated requests change nothing and never
+ * overwrite the date it was first marked sold.
+ */
+export async function setListingSold(id: string, token: string, sold: boolean): Promise<OwnerActionResult> {
+  const limit = await limitByIp("manage:ip");
+  if (!limit.ok) return { ok: false, error: tooManyMessage(limit.retryAfter) };
+  const listing = await managedListing(id, token);
+  if (!listing || typeof sold !== "boolean") return { ok: false, error: NOT_FOUND };
+
+  await db.listing.updateMany({
+    where: { id: listing.id, status: sold ? "ACTIVE" : "SOLD" },
+    data: sold ? { status: "SOLD", soldAt: new Date() } : { status: "ACTIVE", soldAt: null },
   });
   revalidatePath("/");
   revalidatePath(`/listings/${listing.id}`);
-  revalidatePath("/my-listings");
+  revalidatePath(`/manage/${listing.id}/${token}`);
   return { ok: true };
 }
 
-export async function deleteListing(id: string): Promise<OwnerActionResult> {
-  const listing = await ownedListing(id, { verified: false });
-  if (!listing) return { ok: false, error: GONE };
+export type ManagedStatus = {
+  id: string;
+  /** MISSING when the listing was deleted or the token doesn't match. */
+  status: "ACTIVE" | "SOLD" | "MISSING";
+  soldAt: string | null;
+};
+
+/**
+ * The current status of listings a device has saved links for, so My listings
+ * can show sold and active ones. Each entry needs its own valid token.
+ */
+export async function listingStatuses(items: { id: string; token: string }[]): Promise<ManagedStatus[]> {
+  const limit = await limitByIp("manage:ip");
+  if (!limit.ok || !Array.isArray(items)) return [];
+  const results: ManagedStatus[] = [];
+  for (const item of items.slice(0, 100)) {
+    const listing = await managedListing(item?.id, item?.token);
+    results.push(
+      listing
+        ? { id: listing.id, status: listing.status, soldAt: listing.soldAt?.toISOString() ?? null }
+        : { id: String(item?.id ?? ""), status: "MISSING", soldAt: null },
+    );
+  }
+  return results;
+}
+
+export async function deleteListing(id: string, token: string): Promise<OwnerActionResult> {
+  const limit = await limitByIp("manage:ip");
+  if (!limit.ok) return { ok: false, error: tooManyMessage(limit.retryAfter) };
+  const listing = await managedListing(id, token);
+  if (!listing) return { ok: false, error: NOT_FOUND };
   await db.listing.deleteMany({ where: { id: listing.id } });
   await deleteImages(listing.images);
   revalidatePath("/");

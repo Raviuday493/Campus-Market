@@ -32,9 +32,17 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
-  // There is no separate sign-up any more; old links land on the welcome screen.
+  // The marketplace has no accounts: old sign-in, verification and account
+  // links go to the home page. Old edit links were replaced by the private
+  // management link, which the seller got when posting.
   async redirects() {
-    return [{ source: "/signup", destination: "/login", permanent: false }];
+    return [
+      { source: "/login", destination: "/", permanent: false },
+      { source: "/signup", destination: "/", permanent: false },
+      { source: "/verify-email", destination: "/", permanent: false },
+      { source: "/account", destination: "/", permanent: false },
+      { source: "/listings/:id/edit", destination: "/", permanent: false },
+    ];
   },
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];

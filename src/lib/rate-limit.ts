@@ -7,15 +7,15 @@ type Rule = { limit: number; windowSeconds: number };
 
 /**
  * Limits per client IP are generous on purpose: a campus network can put
- * hundreds of students behind one public address. The tight limits are per
- * account (failed logins per email, codes per user), so one noisy client can't
- * lock everyone out, and nothing is ever blocked for longer than its window.
+ * hundreds of students behind one public address. Nothing is blocked for
+ * longer than its window.
  */
 export const RULES = {
-  "login:ip": { limit: 100, windowSeconds: 15 * 60 },
-  "login:account": { limit: 10, windowSeconds: 15 * 60 },
-  "otp-send:ip": { limit: 60, windowSeconds: 60 * 60 },
-  "otp-verify:ip": { limit: 120, windowSeconds: 15 * 60 },
+  // New listings from one connection.
+  "create:ip": { limit: 30, windowSeconds: 60 * 60 },
+  // Every edit, mark-sold and delete attempt from one connection. Guessing a
+  // management token is already infeasible; this stops automated hammering.
+  "manage:ip": { limit: 120, windowSeconds: 15 * 60 },
 } as const satisfies Record<string, Rule>;
 
 export type RuleName = keyof typeof RULES;
@@ -55,7 +55,7 @@ export async function hit(rule: RuleName, id: string): Promise<LimitResult> {
   return row.count <= r.limit ? { ok: true } : { ok: false, retryAfter: row.retry };
 }
 
-/** Clears a counter, e.g. failed logins after a successful one. */
+/** Clears a counter. */
 export async function reset(rule: RuleName, id: string) {
   await db.rateLimit.deleteMany({ where: { key: `${rule}:${id}` } });
 }

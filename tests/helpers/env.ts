@@ -22,8 +22,6 @@ if (!process.env.TEST_ENV_READY) {
 }
 
 export const TEST_DATABASE_URL = process.env.DATABASE_URL!;
-export const CAMPUS_DOMAIN =
-  (process.env.ALLOWED_EMAIL_DOMAINS ?? "").split(",")[0]?.trim() || "example.edu";
 
 export function assertTestDatabase() {
   const name = new URL(TEST_DATABASE_URL).pathname;

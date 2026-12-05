@@ -12,6 +12,50 @@
   --font-mono: var(--font-geist-mono);
 }
 
+/* Colours that stay the same in both themes: text on amber buttons, and the dark hero banner. */
+@theme {
+  --color-ink: #1c1c1a;
+  --color-hero: #1c1c1a;
+  --color-on-hero: #ffffff;
+}
+
+/*
+ * Dark mode works by remapping the palette the components already use
+ * (white, stone and the alert colours), so every component follows the theme
+ * without per-element overrides. Applied by the `dark` class on <html>, which
+ * src/app/layout.tsx sets before the first paint.
+ */
+.dark {
+  color-scheme: dark;
+  --background: #121210;
+  --foreground: #ece9e1;
+  --color-white: #1d1c19;
+  --color-hero: #2a2925;
+  --color-stone-50: #161513;
+  --color-stone-100: #1f1e1b;
+  --color-stone-200: #2c2b27;
+  --color-stone-300: #3d3c36;
+  --color-stone-400: #66635b;
+  --color-stone-500: #918d82;
+  --color-stone-600: #aba79c;
+  --color-stone-700: #c6c2b7;
+  --color-stone-800: #dedacf;
+  --color-stone-900: #efece4;
+  --color-stone-950: #faf9f5;
+  --color-amber-50: #2a200f;
+  --color-amber-200: #6b4c14;
+  --color-amber-900: #fde9b0;
+  --color-red-50: #351b1b;
+  --color-red-200: #7f2f2f;
+  --color-red-600: #f87171;
+  --color-red-700: #fca5a5;
+  --color-emerald-50: #112a20;
+  --color-emerald-100: #153a2b;
+  --color-emerald-200: #22614a;
+  --color-emerald-700: #6ee7b7;
+  --color-emerald-800: #a7f3d0;
+}
+
 body {
   background: var(--background);
   color: var(--foreground);
@@ -31,7 +75,7 @@ body {
     @apply mb-1 block text-sm font-medium text-stone-700;
   }
   .btn-primary {
-    @apply inline-flex items-center justify-center whitespace-nowrap rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-60;
+    @apply inline-flex items-center justify-center whitespace-nowrap rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-ink transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-60;
   }
   .btn-secondary {
     @apply inline-flex items-center justify-center whitespace-nowrap rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-stone-800 transition hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-60;

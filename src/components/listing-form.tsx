@@ -3,7 +3,7 @@
 import { useActionState, useEffect, useMemo, useRef, useState } from "react";
 import type { FormState } from "@/lib/form-state";
 import { CATEGORIES, CONDITIONS } from "@/lib/listing-options";
-import { ContactFields, type ContactDefaults, useOtherRows } from "./contact-fields";
+import { ContactFields } from "./contact-fields";
 import { FieldError, invalidProps } from "./field-error";
 import { SubmitButton } from "./submit-button";
 
@@ -81,29 +81,20 @@ function syncInput(input: HTMLInputElement | null, files: File[]) {
 export function ListingForm({
   action,
   initial,
-  contact,
+  contactPhone,
   submitLabel,
 }: {
   action: (state: FormState, formData: FormData) => Promise<FormState>;
   initial?: Initial;
-  /** Contact details to start from: the seller's own on a new listing, the saved ones when editing. */
-  contact: ContactDefaults;
+  /** The contact number to start from: blank for a new listing, the saved one when editing. */
+  contactPhone: string;
   submitLabel: string;
 }) {
   const [state, formAction] = useActionState(action, undefined);
   const v = state?.values ?? initial;
   const e = state?.fieldErrors;
-  const other = useOtherRows(contact.others);
-  // After a failed submit, show what was typed rather than the saved values.
-  const contactNow: ContactDefaults = state?.values
-    ? {
-        phone: state.values.phone ?? "",
-        email: state.values.email ?? "",
-        preferred: state.values.preferredContact ?? "",
-        visibility: state.values.contactVisibility ?? contact.visibility,
-        others: contact.others,
-      }
-    : contact;
+  // After a failed submit, show what was typed rather than the saved number.
+  const phoneNow = state?.values ? (state.values.phone ?? "") : contactPhone;
 
   const [kept, setKept] = useState<string[]>(initial?.images ?? []);
   const [files, setFiles] = useState<File[]>([]);
@@ -239,14 +230,7 @@ export function ListingForm({
         <FieldError id="description-error" errors={e?.description} />
       </div>
 
-      <ContactFields
-        defaults={contactNow}
-        errors={e}
-        rows={other.rows}
-        addRow={other.add}
-        updateRow={other.update}
-        removeRow={other.remove}
-      />
+      <ContactFields phone={phoneNow} errors={e?.phone} />
 
       <fieldset>
         <legend className="label">
@@ -266,7 +250,7 @@ export function ListingForm({
               <li key={p.key} className="relative aspect-square overflow-hidden rounded-lg bg-stone-100">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img src={p.url} alt="" className="h-full w-full object-cover" />
-                <span className="absolute bottom-1 left-1 rounded bg-amber-500 px-1 text-[10px] font-semibold text-stone-950">
+                <span className="absolute bottom-1 left-1 rounded bg-amber-500 px-1 text-[10px] font-semibold text-ink">
                   New
                 </span>
                 <RemoveButton

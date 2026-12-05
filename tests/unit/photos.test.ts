@@ -131,10 +131,6 @@ describe("photo storage", () => {
 describe("photo configuration", () => {
   const good = {
     DATABASE_URL: "postgresql://x",
-    SESSION_SECRET: "x".repeat(32),
-    ALLOWED_EMAIL_DOMAINS: "example.edu",
-    RESEND_API_KEY: "re_x",
-    EMAIL_FROM: "a@b.c",
     CLIENT_IP_HEADER: "x-real-ip",
   };
   const restore = () => {

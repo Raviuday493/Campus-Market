@@ -1,17 +1,12 @@
 import type { Metadata } from "next";
 import Image from "next/image";
-import type { Listing } from "@/generated/prisma/client";
-import { photo } from "@/lib/photo";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { ListingOwnerActions } from "@/components/listing-owner-actions";
-import { getCurrentUser } from "@/lib/auth";
-import { type ContactMethodKey, handleLink } from "@/lib/contact";
 import { db } from "@/lib/db";
 import { CATEGORIES, CONDITIONS, formatPrice, timeAgo } from "@/lib/listing-options";
-import { normalizePhone, whatsappLink } from "@/lib/phone";
-import { type ListingContact, listingContact } from "@/lib/seller-contact";
+import { normalizePhone } from "@/lib/phone";
+import { photo } from "@/lib/photo";
 
 export const metadata: Metadata = { title: "Listing" };
 
@@ -33,13 +28,7 @@ export default function ListingPage({ params }: PageProps<"/listings/[id]">) {
 async function ListingDetail({ params }: { params: Params }) {
   const { id } = await params;
   // A missing id gets a real 404 from proxy.ts; this catches a listing deleted mid-request.
-  const listing = await db.listing.findUnique({
-    where: { id },
-    include: {
-      // Contact details are decided per viewer in listingContact(), never loaded for display here.
-      seller: { select: { id: true, name: true } },
-    },
-  });
+  const listing = await db.listing.findUnique({ where: { id } });
   if (!listing) notFound();
 
   const sold = listing.status === "SOLD";
@@ -100,18 +89,14 @@ async function ListingDetail({ params }: { params: Params }) {
           <p className={`mt-1 text-3xl font-bold ${sold ? "text-stone-400 line-through" : ""}`}>
             {formatPrice(listing.price)}
           </p>
-          <p className="mt-1 text-xs text-stone-500">
-            Posted {timeAgo(listing.createdAt)} by {listing.seller.name}
-          </p>
+          <p className="mt-1 text-xs text-stone-500">Posted {timeAgo(listing.createdAt)}</p>
         </div>
 
         <p className="whitespace-pre-line break-words text-sm leading-relaxed text-stone-700">
           {listing.description}
         </p>
 
-        <Suspense fallback={<div className="h-32 animate-pulse rounded-xl bg-stone-100" />}>
-          <SellerPanel listing={listing} />
-        </Suspense>
+        <ContactPanel phone={listing.contactPhone} sold={sold} />
 
         <p className="rounded-lg bg-stone-100 px-3 py-2 text-xs text-stone-600">
           Meet on campus in a public place, and check the item before you pay.
@@ -121,26 +106,14 @@ async function ListingDetail({ params }: { params: Params }) {
   );
 }
 
-async function SellerPanel({ listing }: { listing: Listing & { seller: { id: string; name: string } } }) {
-  const user = await getCurrentUser();
-  const { seller } = listing;
-  const next = `/listings/${listing.id}`;
-  const sold = listing.status === "SOLD";
-
-  if (user?.id === seller.id) {
-    return (
-      <div className="rounded-xl border border-stone-200 bg-white p-4">
-        <p className="mb-3 text-sm font-medium">This is your listing</p>
-        <ListingOwnerActions id={listing.id} sold={sold} title={listing.title} />
-      </div>
-    );
-  }
-
+/** The seller's number is public: anyone with the link can call it. */
+function ContactPanel({ phone, sold }: { phone: string | null; sold: boolean }) {
   if (sold) {
     return (
       <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm">
-        <p className="font-medium">This item has been sold</p>
+        <p className="font-medium">SOLD: this item is no longer available</p>
         <p className="mt-1 text-stone-500">
+          The seller has marked it sold, so it isn&apos;t on the marketplace any more.{" "}
           <Link href="/" className="underline hover:text-stone-900">
             Browse other listings
           </Link>
@@ -148,126 +121,32 @@ async function SellerPanel({ listing }: { listing: Listing & { seller: { id: str
       </div>
     );
   }
-
-  const { access, contact } = await listingContact(listing);
-
-  if (access.kind === "private") {
+  const e164 = normalizePhone(phone);
+  if (!e164) {
     return (
-      <Notice title="Interested?">This seller keeps their contact details private.</Notice>
+      <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm">
+        <p className="font-medium">Contact the seller</p>
+        <p className="mt-1 text-stone-600">The seller hasn&apos;t added a contact number.</p>
+      </div>
     );
   }
-  if (access.kind === "after_accept") {
-    return (
-      <Notice title="Interested?">
-        The seller shares contact details after accepting a buyer&apos;s request.
-      </Notice>
-    );
-  }
-  if (access.kind === "sign_in") {
-    return (
-      <Notice title="Interested?" body={`Log in with your campus email to contact ${seller.name}.`}>
-        <Link href={`/login?next=${encodeURIComponent(next)}`} className="btn-primary mt-3">
-          Log in to contact
-        </Link>
-      </Notice>
-    );
-  }
-  if (access.kind === "verify") {
-    return (
-      <Notice title="Interested?" body="Verify your campus email to see the seller's contact details.">
-        <Link href={`/verify-email?next=${encodeURIComponent(next)}`} className="btn-primary mt-3">
-          Verify email
-        </Link>
-      </Notice>
-    );
-  }
-  if (!contact) return null;
-  return <ContactOptions sellerName={seller.name} title={listing.title} contact={contact} />;
-}
-
-function Notice({ title, body, children }: { title: string; body?: string; children?: React.ReactNode }) {
   return (
     <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm">
-      <p className="font-medium">{title}</p>
-      {body && <p className="mt-1 text-stone-600">{body}</p>}
-      {children}
+      <p className="font-medium">Contact the seller</p>
+      <p className="mt-2 text-xl font-semibold tabular-nums">{formatIndian(e164)}</p>
+      <div className="mt-3">
+        <a href={`tel:${e164}`} className="btn-primary">
+          Call seller
+        </a>
+      </div>
     </div>
   );
 }
 
-type Option = { key: string; method: ContactMethodKey; label: string; href?: string };
-
-/** Only the contact methods the seller actually filled in, preferred one first. */
-function contactOptions(sellerName: string, title: string, contact: ListingContact): Option[] {
-  const message = `Hi ${sellerName}, I'm interested in "${title}" on Campus Marketplace. Is it still available?`;
-  const options: Option[] = [];
-  const phone = normalizePhone(contact.phone);
-  if (phone) {
-    options.push({ key: "PHONE", method: "PHONE", label: "Call", href: `tel:${phone}` });
-    const whatsapp = whatsappLink(phone, message);
-    if (whatsapp) options.push({ key: "WHATSAPP", method: "WHATSAPP", label: "WhatsApp", href: whatsapp });
-  }
-  if (contact.email) {
-    options.push({
-      key: "EMAIL",
-      method: "EMAIL",
-      label: "Email",
-      href: `mailto:${contact.email}?subject=${encodeURIComponent(title)}&body=${encodeURIComponent(message)}`,
-    });
-  }
-  for (const other of contact.others) {
-    const href = handleLink(other);
-    if (other.kind === "TELEGRAM") {
-      options.push({ key: `t-${other.handle}`, method: "TELEGRAM", label: `Telegram @${other.handle}`, href: href ?? undefined });
-    } else if (other.kind === "INSTAGRAM") {
-      options.push({ key: `i-${other.handle}`, method: "OTHER", label: `Instagram @${other.handle}`, href: href ?? undefined });
-    } else {
-      // Free text is shown as plain text only, never turned into a link.
-      options.push({ key: `o-${other.handle}`, method: "OTHER", label: `Other: ${other.handle}` });
-    }
-  }
-  const rank = (o: Option) => (o.method === contact.preferred ? 0 : 1);
-  return options.sort((a, b) => rank(a) - rank(b));
-}
-
-function ContactOptions({ sellerName, title, contact }: { sellerName: string; title: string; contact: ListingContact }) {
-  const options = contactOptions(sellerName, title, contact);
-  if (options.length === 0) {
-    return <Notice title={`Contact ${sellerName}`}>The seller hasn&apos;t added a contact method yet.</Notice>;
-  }
-  return (
-    <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm">
-      <p className="font-medium">Contact {sellerName}</p>
-      <ul className="mt-3 flex flex-wrap gap-2">
-        {options.map((option) => {
-          const preferred = option.method === contact.preferred;
-          const className = preferred ? "btn-primary" : "btn-secondary";
-          const badge = preferred ? <span className="ml-1 text-xs opacity-80">(preferred)</span> : null;
-          if (!option.href) {
-            return (
-              <li key={option.key} className="rounded-lg border border-stone-300 px-3 py-2">
-                {option.label}
-                {badge}
-              </li>
-            );
-          }
-          const external = option.href.startsWith("https://");
-          return (
-            <li key={option.key}>
-              <a
-                href={option.href}
-                className={className}
-                {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
-              >
-                {option.label}
-                {badge}
-              </a>
-            </li>
-          );
-        })}
-      </ul>
-    </div>
-  );
+/** "+919876543210" -> "+91 98765 43210". */
+function formatIndian(e164: string) {
+  const digits = e164.replace(/\D/g, "").slice(-10);
+  return `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
 }
 
 function DetailSkeleton() {
